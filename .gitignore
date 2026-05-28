@@ -73,3 +73,7 @@ Desktop.ini
 # --- Uploads & generated runtime files (API wwwroot in Docker volume) ---
 **/wwwroot/uploads/
 **/wwwroot/temp/
+.dist/
+node_modules/
+.next/
+cache/
