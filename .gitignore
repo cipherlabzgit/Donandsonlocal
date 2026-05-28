@@ -12,6 +12,8 @@ node_modules/
 **/node_modules/
 .next/
 **/.next/
+.dist/
+**/.dist/
 out/
 **/out/
 .turbo/
@@ -26,6 +28,15 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 .pnpm-store/
+.cache/
+**/.cache/
+cache/
+**/cache/
+.parcel-cache/
+**/.parcel-cache/
+.eslintcache
+**/.eslintcache
+.stylelintcache
 
 # --- .NET / Visual Studio ---
 **/bin/
@@ -34,6 +45,8 @@ pnpm-debug.log*
 **/Release/
 **/TestResults/
 **/coverage/
+**/artifacts/
+artifacts/
 *.coverage
 *.coveragexml
 *.user
@@ -43,6 +56,14 @@ pnpm-debug.log*
 *.sln.docstates
 .vs/
 **/.vs/
+*.nupkg
+**/packages/
+project.lock.json
+project.fragment.lock.json
+appsettings.Local.json
+!**/appsettings.Local.example.json
+secrets.json
+**/secrets.json
 
 # --- IDE & editors ---
 .idea/
@@ -56,6 +77,7 @@ pnpm-debug.log*
 !.vscode/extensions.json
 !.vscode/*.code-snippets
 .history/
+.cursor/
 
 # --- Docker / local data ---
 postgres_data/
@@ -73,7 +95,21 @@ Desktop.ini
 # --- Uploads & generated runtime files (API wwwroot in Docker volume) ---
 **/wwwroot/uploads/
 **/wwwroot/temp/
-.dist/
-node_modules/
-.next/
-cache/
+
+# --- Tests & E2E reports ---
+coverage/
+.nyc_output/
+playwright-report/
+test-results/
+blob-report/
+playwright/.cache/
+
+# --- Temp, backups, merge junk ---
+*.bak
+*.tmp
+*.temp
+*.orig
+*.rej
+.scratch/
+scratch/
+**/scratch/
