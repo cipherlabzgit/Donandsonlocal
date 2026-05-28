@@ -1,0 +1,11 @@
+.git
+.vscode
+node_modules
+.dist
+.next
+npm-debug.log*
+.env
+.env.*
+!.env.example
+*.tsbuildinfo
+.vercel

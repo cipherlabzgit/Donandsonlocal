@@ -1,0 +1,109 @@
+# OpenSky HRM — PostgreSQL + API + Next.js frontend
+# From repo root:  docker compose up -d --build
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: openskyhrm-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-openskyhrm}
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-openskyhrm}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  api:
+    build:
+      context: ./Backend
+      dockerfile: ./Dockerfile
+    container_name: openskyhrm-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${API_PORT:-5000}:8080"
+    environment:
+      ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Development}
+      ASPNETCORE_URLS: http://+:8080
+      ConnectionStrings__DefaultConnection: >-
+        Host=postgres;Port=5432;Database=${POSTGRES_DB:-openskyhrm};
+        Username=${POSTGRES_USER:-postgres};Password=${POSTGRES_PASSWORD:-postgres}
+      ConnectionStrings__HangfireConnection: >-
+        Host=postgres;Port=5432;Database=${POSTGRES_DB:-openskyhrm};
+        Username=${POSTGRES_USER:-postgres};Password=${POSTGRES_PASSWORD:-postgres}
+      Jwt__Key: ${JWT_KEY:-OpenSkyHRM-SuperSecure-JWT-Key-Change-In-Prod-256bit!}
+      Jwt__Issuer: ${JWT_ISSUER:-OpenSkyHRM}
+      Jwt__Audience: ${JWT_AUDIENCE:-OpenSkyHRM}
+      Cors__Origins__0: ${CORS_ORIGIN_1:-http://localhost:3001}
+      Cors__Origins__1: ${CORS_ORIGIN_2:-http://127.0.0.1:3001}
+      Cors__Origins__2: ${CORS_ORIGIN_3:-}
+      Hangfire__ResetSchemaOnStartup: ${HANGFIRE_RESET_SCHEMA:-true}
+      CustomerReset__BootstrapAdminUsername: ${BOOTSTRAP_ADMIN_USERNAME:-admin}
+      CustomerReset__BootstrapAdminPassword: ${BOOTSTRAP_ADMIN_PASSWORD:-Admin@123}
+      Seed__AdminOnStartup: ${SEED_ADMIN_ON_STARTUP:-true}
+      Seed__AdminResetPassword: ${SEED_ADMIN_RESET_PASSWORD:-true}
+      Seed__DemoData: ${SEED_DEMO_DATA:-false}
+      Smtp__Host: ${SMTP_HOST:-}
+      Smtp__Port: ${SMTP_PORT:-}
+      Smtp__From: ${SMTP_FROM:-}
+      Smtp__FromName: ${SMTP_FROM_NAME:-}
+      Smtp__Username: ${SMTP_USERNAME:-}
+      Smtp__Password: ${SMTP_PASSWORD:-}
+      Smtp__EnableSsl: ${SMTP_ENABLE_SSL:-false}
+      SendGrid__ApiKey: ${SENDGRID_API_KEY:-}
+    volumes:
+      - api_wwwroot:/app/wwwroot
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+
+  frontend:
+    build:
+      context: ./Frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-/hrm-backend}
+        API_URL: ${API_URL:-http://api:8080}
+    container_name: openskyhrm-frontend
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${FRONTEND_PORT:-3001}:3000"
+    environment:
+      DOCKER_BUILD: "1"
+      API_URL: ${API_URL:-http://api:8080}
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-/hrm-backend}
+      NODE_ENV: production
+
+  # Optional local email capture — start with: docker compose --profile mail up -d
+  mailpit:
+    profiles: ["mail"]
+    image: axllent/mailpit:latest
+    container_name: openskyhrm-mailpit
+    restart: unless-stopped
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+
+volumes:
+  postgres_data:
+  api_wwwroot:

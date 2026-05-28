@@ -1,0 +1,15 @@
+**/.git
+**/.vs
+**/.vscode
+**/bin
+**/obj
+**/*.user
+**/*.suo
+**/TestResults
+**/.env
+**/.env.*
+**/node_modules
+**/docs
+**/_employee_props.txt
+OpenSkyHRM.Application.Tests
+scripts

@@ -1,0 +1,1138 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using OpenSkyHRM.Application.Common;
+using OpenSkyHRM.Application.DTOs.LeaveAttendance;
+using OpenSkyHRM.Application.Interfaces;
+using OpenSkyHRM.Domain;
+using OpenSkyHRM.Domain.Entities;
+using OpenSkyHRM.Domain.Enums;
+using OpenSkyHRM.Persistence;
+
+namespace OpenSkyHRM.Application.Services;
+
+public class LeaveService : ILeaveService
+{
+    private const string CarryForwardAvailabilityMonthsKey = "CarryForwardAvailabilityMonths";
+    private const string CarryForwardNarrativeKey = "CarryForwardNarrativeJson";
+
+    private readonly AppDbContext _db;
+    private readonly IEmailService _emailService;
+    private readonly ILogger<LeaveService> _logger;
+    private readonly ISystemSettingService _systemSettings;
+    private readonly IBusinessClock _clock;
+
+    public LeaveService(
+        AppDbContext db,
+        IEmailService emailService,
+        ILogger<LeaveService> logger,
+        ISystemSettingService systemSettings,
+        IBusinessClock clock)
+    {
+        _db = db;
+        _emailService = emailService;
+        _logger = logger;
+        _systemSettings = systemSettings;
+        _clock = clock;
+    }
+
+    // ───── Dashboard ─────
+
+    public async Task<LeaveDashboardDto> GetDashboardAsync()
+    {
+        var now = DateTime.UtcNow;
+        var totalRequests = await _db.Set<LeaveRequest>().CountAsync();
+        var pendingApprovals = await _db.Set<LeaveRequest>().CountAsync(r => r.Status == ApprovalStatus.Pending);
+        var approvedThisMonth = await _db.Set<LeaveRequest>()
+            .CountAsync(r => r.Status == ApprovalStatus.Approved && r.ApprovedAt != null && r.ApprovedAt.Value.Month == now.Month && r.ApprovedAt.Value.Year == now.Year);
+        var upcomingHolidays = await _db.Set<Holiday>().CountAsync(h => h.Date >= now.Date);
+        var activeLeaveTypes = await _db.Set<LeaveType>().CountAsync(t => t.IsActive);
+
+        var recentEntities = await _db.Set<LeaveRequest>()
+            .Include(r => r.Employee).Include(r => r.LeaveType)
+            .Include(r => r.Approver).Include(r => r.Level1Approver).Include(r => r.Level2Approver)
+            .OrderByDescending(r => r.CreatedAt).Take(5)
+            .ToListAsync();
+        var recent = new List<LeaveRequestDto>();
+        foreach (var r in recentEntities)
+        {
+            var dto = MapToDto(r);
+            dto.ResponsibleUserName = await GetResponsibleUserNameAsync(r);
+            recent.Add(dto);
+        }
+
+        return new LeaveDashboardDto
+        {
+            TotalRequests = totalRequests,
+            PendingApprovals = pendingApprovals,
+            ApprovedThisMonth = approvedThisMonth,
+            UpcomingHolidays = upcomingHolidays,
+            ActiveLeaveTypes = activeLeaveTypes,
+            RecentRequests = recent,
+        };
+    }
+
+    // ───── Leave Requests ─────
+
+    public async Task<PagedResult<LeaveRequestDto>> GetLeaveRequestsAsync(int page = 1, int pageSize = 20, string? status = null, Guid? employeeId = null, DateTime? fromDate = null, DateTime? toDate = null, IReadOnlyList<Guid>? allowedEmployeeIds = null, Guid? excludeEmployeeId = null)
+    {
+        var query = _db.Set<LeaveRequest>()
+            .Include(r => r.Employee)
+            .Include(r => r.LeaveType)
+            .Include(r => r.Approver)
+            .Include(r => r.Level1Approver)
+            .Include(r => r.Level2Approver)
+            .AsQueryable();
+
+        if (allowedEmployeeIds != null && allowedEmployeeIds.Count > 0)
+            query = query.Where(r => allowedEmployeeIds.Contains(r.EmployeeId));
+
+        if (excludeEmployeeId.HasValue)
+            query = query.Where(r => r.EmployeeId != excludeEmployeeId.Value);
+
+        if (!string.IsNullOrWhiteSpace(status) && Enum.TryParse<ApprovalStatus>(status, true, out var s))
+            query = query.Where(r => r.Status == s);
+
+        if (employeeId.HasValue)
+            query = query.Where(r => r.EmployeeId == employeeId.Value);
+
+        if (fromDate.HasValue)
+            query = query.Where(r => r.StartDate >= fromDate.Value);
+
+        if (toDate.HasValue)
+            query = query.Where(r => r.EndDate <= toDate.Value);
+
+        var total = await query.CountAsync();
+
+        var entities = await query
+            .OrderByDescending(r => r.CreatedAt)
+            .Skip((page - 1) * pageSize)
+            .Take(pageSize)
+            .ToListAsync();
+
+        var items = new List<LeaveRequestDto>();
+        foreach (var r in entities)
+        {
+            var dto = MapToDto(r);
+            dto.ResponsibleUserName = await GetResponsibleUserNameAsync(r);
+            items.Add(dto);
+        }
+
+        return new PagedResult<LeaveRequestDto> { Items = items, TotalCount = total, Page = page, PageSize = pageSize };
+    }
+
+    public async Task<LeaveRequestDto> CreateLeaveRequestAsync(CreateLeaveRequestDto dto, string? medicalCertificateUrl = null)
+    {
+        var employee = await _db.Employees.FirstOrDefaultAsync(e => e.Id == dto.EmployeeId && !e.IsDeleted);
+        if (employee is null)
+            throw new InvalidOperationException("Employee not found.");
+
+        if (!employee.IsTopOfHierarchy)
+        {
+            var hasDirectSupervisor = await _db.Set<EmployeeSupervisor>()
+                .AnyAsync(s => !s.IsDeleted && s.EmployeeId == dto.EmployeeId && s.ReportingMethod == "Direct");
+
+            if (!hasDirectSupervisor)
+                throw new InvalidOperationException("Cannot apply for leave: no direct supervisor is assigned. Please contact HR to assign a supervisor.");
+        }
+
+        // Check for overlapping leave requests (any leave type, any active status)
+        var hasOverlap = await _db.Set<LeaveRequest>()
+            .AnyAsync(r => r.EmployeeId == dto.EmployeeId &&
+                (r.Status == ApprovalStatus.Pending || r.Status == ApprovalStatus.PendingLevel2 || r.Status == ApprovalStatus.Approved) &&
+                r.StartDate <= dto.EndDate && r.EndDate >= dto.StartDate);
+        if (hasOverlap)
+            throw new InvalidOperationException("Leave already exists for one or more of the selected dates. Please choose different dates.");
+
+        var leaveType = await _db.Set<LeaveType>().AsNoTracking().FirstOrDefaultAsync(lt => lt.Id == dto.LeaveTypeId && !lt.IsDeleted);
+        if (leaveType is null)
+            throw new InvalidOperationException("Leave type not found.");
+
+        var isSickLeave = string.Equals(leaveType.Code, "LT-SIC", StringComparison.OrdinalIgnoreCase);
+        var sickLeaveRequiresMedicalPdf = isSickLeave && dto.TotalDays > 2;
+        if (sickLeaveRequiresMedicalPdf && string.IsNullOrWhiteSpace(medicalCertificateUrl))
+            throw new InvalidOperationException("A medical certificate (PDF) is required for sick leave longer than 2 days.");
+
+        if (!isSickLeave)
+            medicalCertificateUrl = null;
+
+        if (string.Equals(leaveType.Code, "LT-ANN", StringComparison.OrdinalIgnoreCase))
+        {
+            var start = dto.StartDate.Date;
+            var end = dto.EndDate.Date;
+            var calendarSpanDays = (end - start).TotalDays + 1;
+            if (calendarSpanDays < 7 || dto.TotalDays < 7)
+                throw new InvalidOperationException("Annual leave must be at least 7 consecutive calendar days with at least 7 leave days (Shop & Office Act).");
+        }
+
+        var skipEntireBalanceCheck = string.Equals(leaveType.Code, "LT-NPL", StringComparison.OrdinalIgnoreCase);
+        /** Sick leave may be submitted with a medical certificate even when no balance row exists; maternity requires HR assignment (balance). */
+        var sickLeaveAllowsMissingBalance =
+            string.Equals(leaveType.Code, "LT-SIC", StringComparison.OrdinalIgnoreCase);
+        var startDate = dto.StartDate.Date;
+
+        if (!skipEntireBalanceCheck)
+        {
+            var balances = await _db.Set<LeaveBalance>()
+                .Where(b => b.EmployeeId == dto.EmployeeId && b.LeaveTypeId == dto.LeaveTypeId)
+                .ToListAsync();
+            var balance = balances.FirstOrDefault(b =>
+                b.PeriodStart.HasValue && b.PeriodEnd.HasValue
+                    ? startDate >= b.PeriodStart.Value.Date && startDate <= b.PeriodEnd.Value.Date
+                    : b.Year == startDate.Year);
+            if (balance is null)
+            {
+                if (!sickLeaveAllowsMissingBalance)
+                    throw new InvalidOperationException($"No leave balance found for this leave type covering {startDate:d MMM yyyy}. Assign a balance for the relevant period first.");
+            }
+            else
+            {
+                var asOf = _clock.Now.Date;
+                var avM = await GetCarryForwardAvailabilityMonthsAsync();
+                var openingSaved = EnsureBroughtForwardOpeningRecorded(balance);
+                var forfeitSaved = TryForfeitCarryAfterWindowEnded(balance, avM, asOf, out var oldCf);
+                if (forfeitSaved)
+                {
+                    _logger.LogInformation(
+                        "Forfeited unused carry on balance {BalanceId}: CarriedForward {From} -> {To}.",
+                        balance.Id, oldCf, balance.CarriedForward);
+                }
+                if (openingSaved || forfeitSaved)
+                    await _db.SaveChangesAsync();
+
+                var periodStart = balance.PeriodStart ?? new DateTime(balance.Year, 1, 1);
+                var periodEnd = balance.PeriodEnd ?? new DateTime(balance.Year, 12, 31);
+                var pendingDays = await _db.Set<LeaveRequest>()
+                    .Where(r => r.EmployeeId == dto.EmployeeId && r.LeaveTypeId == dto.LeaveTypeId &&
+                        r.StartDate.Date >= periodStart && r.StartDate.Date <= periodEnd &&
+                        (r.Status == ApprovalStatus.Pending || r.Status == ApprovalStatus.PendingLevel2))
+                    .SumAsync(r => r.TotalDays);
+                var fullRemaining = balance.Entitled + balance.CarriedForward - balance.Used - pendingDays;
+                decimal effectiveRemaining = fullRemaining;
+                if (balance.CarriedForward > 0)
+                {
+                    var avMonths = await GetCarryForwardAvailabilityMonthsAsync();
+                    if (avMonths < 12 && !IsInCarryForwardUseWindow(startDate, balance, avMonths))
+                    {
+                        var entitledPortion = balance.Entitled - balance.Used - pendingDays;
+                        effectiveRemaining = Math.Max(0, entitledPortion);
+                        if (dto.TotalDays > effectiveRemaining)
+                        {
+                            var wEnd = GetCarryForwardWindowEndDisplay(balance, avMonths);
+                            throw new InvalidOperationException(
+                                $"Carried-forward leave is only available during the first {avMonths} month(s) of the balance period (up to {wEnd}). " +
+                                $"On this start date, days from carry forward cannot be used; entitlement-only available: {effectiveRemaining:F1} day(s), requested: {dto.TotalDays:F1}.");
+                        }
+                    }
+                }
+
+                if (dto.TotalDays > effectiveRemaining)
+                    throw new InvalidOperationException($"Insufficient leave balance. Available: {effectiveRemaining:F1} days, requested: {dto.TotalDays:F1} days.");
+            }
+        }
+
+        var request = new LeaveRequest
+        {
+            EmployeeId = dto.EmployeeId,
+            LeaveTypeId = dto.LeaveTypeId,
+            StartDate = dto.StartDate,
+            EndDate = dto.EndDate,
+            TotalDays = dto.TotalDays,
+            Reason = dto.Reason,
+            CoveragePerson = dto.CoveragePerson,
+            MedicalCertificateUrl = string.IsNullOrWhiteSpace(medicalCertificateUrl) ? null : medicalCertificateUrl.Trim(),
+            Status = ApprovalStatus.Pending,
+        };
+
+        _db.Set<LeaveRequest>().Add(request);
+        await _db.SaveChangesAsync();
+
+        var created = await _db.Set<LeaveRequest>()
+            .Include(r => r.Employee).Include(r => r.LeaveType)
+            .FirstAsync(r => r.Id == request.Id);
+
+        var result = MapToDto(created);
+
+        var recipientEmail = await ResolveLeaveNotificationEmailAsync(employee.Id, employee.Email);
+        if (string.IsNullOrWhiteSpace(recipientEmail))
+        {
+            _logger.LogInformation(
+                "Leave request {LeaveRequestId} created; no confirmation email (employee has no work email and no linked user email).",
+                request.Id);
+        }
+        else
+        {
+            try
+            {
+                await _emailService.SendLeaveApplicationConfirmationAsync(
+                    recipientEmail,
+                    employee.FullName,
+                    created.LeaveType?.Name ?? "Leave",
+                    created.StartDate,
+                    created.EndDate,
+                    created.TotalDays,
+                    created.Status.ToString(),
+                    created.Reason);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Leave request {LeaveRequestId} saved but confirmation email to {Email} failed.", request.Id, recipientEmail);
+            }
+        }
+
+        return result;
+    }
+
+    public async Task<LeaveRequestDto?> ApproveLeaveRequestAsync(Guid id, Guid approverId, ApproveRejectLeaveDto dto)
+    {
+        var request = await _db.Set<LeaveRequest>().FindAsync(id);
+        if (request is null) return null;
+        if (request.Status != ApprovalStatus.Pending && request.Status != ApprovalStatus.PendingLevel2) return null;
+
+        var maxLevels = await GetApprovalLevels();
+        var now = DateTime.UtcNow;
+
+        if (request.CurrentApprovalLevel == 1)
+        {
+            request.Level1ApproverId = approverId;
+            request.Level1Remarks = dto.Remarks;
+            request.Level1ApprovedAt = now;
+
+            if (maxLevels >= 2)
+            {
+                var l1SupervisorId = await GetDirectSupervisorIdAsync(approverId);
+                if (l1SupervisorId.HasValue)
+                {
+                    request.Status = ApprovalStatus.PendingLevel2;
+                    request.CurrentApprovalLevel = 2;
+                }
+                else
+                {
+                    request.Status = ApprovalStatus.Approved;
+                    request.ApproverId = approverId;
+                    request.ApproverRemarks = dto.Remarks;
+                    request.ApprovedAt = now;
+                }
+            }
+            else
+            {
+                request.Status = ApprovalStatus.Approved;
+                request.ApproverId = approverId;
+                request.ApproverRemarks = dto.Remarks;
+                request.ApprovedAt = now;
+            }
+        }
+        else if (request.CurrentApprovalLevel == 2)
+        {
+            request.Level2ApproverId = approverId;
+            request.Level2Remarks = dto.Remarks;
+            request.Level2ApprovedAt = now;
+            request.Status = ApprovalStatus.Approved;
+            request.ApproverId = approverId;
+            request.ApproverRemarks = dto.Remarks;
+            request.ApprovedAt = now;
+        }
+
+        if (request.Status == ApprovalStatus.Approved)
+        {
+            var startDate = request.StartDate.Date;
+            var balances = await _db.Set<LeaveBalance>()
+                .Where(b => b.EmployeeId == request.EmployeeId && b.LeaveTypeId == request.LeaveTypeId)
+                .ToListAsync();
+            var bal = balances.FirstOrDefault(b =>
+                b.PeriodStart.HasValue && b.PeriodEnd.HasValue
+                    ? startDate >= b.PeriodStart.Value.Date && startDate <= b.PeriodEnd.Value.Date
+                    : b.Year == startDate.Year);
+            if (bal != null)
+            {
+                bal.Used += request.TotalDays;
+                var avM = await GetCarryForwardAvailabilityMonthsAsync();
+                EnsureBroughtForwardOpeningRecorded(bal);
+                if (TryForfeitCarryAfterWindowEnded(bal, avM, _clock.Now.Date, out var beforeCf))
+                    _logger.LogInformation("Carry forfeit on approve for balance {BalanceId}: {From} -> {To}.", bal.Id, beforeCf, bal.CarriedForward);
+            }
+        }
+
+        await _db.SaveChangesAsync();
+
+        return await GetLeaveRequestByIdAsync(id);
+    }
+
+    public async Task<LeaveRequestDto?> RejectLeaveRequestAsync(Guid id, Guid approverId, ApproveRejectLeaveDto dto)
+    {
+        var request = await _db.Set<LeaveRequest>().FindAsync(id);
+        if (request is null) return null;
+        if (request.Status != ApprovalStatus.Pending && request.Status != ApprovalStatus.PendingLevel2) return null;
+
+        if (request.CurrentApprovalLevel == 1)
+        {
+            request.Level1ApproverId = approverId;
+            request.Level1Remarks = dto.Remarks;
+        }
+        else
+        {
+            request.Level2ApproverId = approverId;
+            request.Level2Remarks = dto.Remarks;
+        }
+
+        request.Status = ApprovalStatus.Rejected;
+        request.ApproverId = approverId;
+        request.ApproverRemarks = dto.Remarks;
+        await _db.SaveChangesAsync();
+
+        return await GetLeaveRequestByIdAsync(id);
+    }
+
+    /// <summary>Work email on the employee record, or login email from a user linked to that employee.</summary>
+    private async Task<string?> ResolveLeaveNotificationEmailAsync(Guid employeeId, string? employeeWorkEmail)
+    {
+        if (!string.IsNullOrWhiteSpace(employeeWorkEmail))
+            return employeeWorkEmail.Trim();
+
+        var userEmail = await _db.Users.AsNoTracking()
+            .Where(u => u.EmployeeId == employeeId && !u.IsDeleted && !string.IsNullOrWhiteSpace(u.Email))
+            .OrderByDescending(u => u.IsActive)
+            .ThenByDescending(u => u.LastLoginAt)
+            .Select(u => u.Email)
+            .FirstOrDefaultAsync();
+
+        return string.IsNullOrWhiteSpace(userEmail) ? null : userEmail.Trim();
+    }
+
+    private async Task<int> GetApprovalLevels()
+    {
+        var setting = await _db.SystemSettings.FirstOrDefaultAsync(s => s.Key == "LeaveApprovalLevels");
+        return int.TryParse(setting?.Value, out var levels) && levels >= 1 && levels <= 2 ? levels : 1;
+    }
+
+    private async Task<Guid?> GetDirectSupervisorIdAsync(Guid employeeId)
+    {
+        var id = await _db.Set<EmployeeSupervisor>()
+            .Where(es => !es.IsDeleted && es.EmployeeId == employeeId && es.ReportingMethod == "Direct")
+            .Select(es => es.SupervisorId)
+            .FirstOrDefaultAsync();
+        if (id != default) return id;
+        var emp = await _db.Employees.AsNoTracking().FirstOrDefaultAsync(e => e.Id == employeeId && !e.IsDeleted);
+        return emp?.ManagerId;
+    }
+
+    private async Task<LeaveRequestDto?> GetLeaveRequestByIdAsync(Guid id)
+    {
+        var r = await _db.Set<LeaveRequest>()
+            .Include(x => x.Employee).Include(x => x.LeaveType)
+            .Include(x => x.Approver).Include(x => x.Level1Approver).Include(x => x.Level2Approver)
+            .FirstOrDefaultAsync(x => x.Id == id);
+        if (r is null) return null;
+        var dto = MapToDto(r);
+        dto.ResponsibleUserName = await GetResponsibleUserNameAsync(r);
+        return dto;
+    }
+
+    private static LeaveRequestDto MapToDto(LeaveRequest r) => new()
+    {
+        Id = r.Id,
+        EmployeeName = r.Employee.FirstName + " " + r.Employee.LastName,
+        EmployeeCode = r.Employee.EmployeeCode,
+        EmployeeId = r.EmployeeId,
+        LeaveTypeName = r.LeaveType.Name,
+        StartDate = r.StartDate, EndDate = r.EndDate, TotalDays = r.TotalDays,
+        Reason = r.Reason, Status = r.Status.ToString(),
+        CoveragePerson = r.CoveragePerson, ApproverRemarks = r.ApproverRemarks,
+        CreatedAt = r.CreatedAt,
+        CurrentApprovalLevel = r.CurrentApprovalLevel,
+        Level1ApproverId = r.Level1ApproverId,
+        Level1ApproverName = r.Level1Approver != null ? r.Level1Approver.FirstName + " " + r.Level1Approver.LastName : null,
+        Level1Remarks = r.Level1Remarks,
+        Level1ApprovedAt = r.Level1ApprovedAt,
+        Level2ApproverId = r.Level2ApproverId,
+        Level2ApproverName = r.Level2Approver != null ? r.Level2Approver.FirstName + " " + r.Level2Approver.LastName : null,
+        Level2Remarks = r.Level2Remarks,
+        Level2ApprovedAt = r.Level2ApprovedAt,
+        ApproverName = r.Approver != null ? r.Approver.FirstName + " " + r.Approver.LastName : null,
+        MedicalCertificateUrl = r.MedicalCertificateUrl,
+    };
+
+    private async Task<string?> GetResponsibleUserNameAsync(LeaveRequest r)
+    {
+        if (r.Status == ApprovalStatus.Approved)
+            return r.Level2Approver != null ? r.Level2Approver.FirstName + " " + r.Level2Approver.LastName : r.Level1Approver != null ? r.Level1Approver.FirstName + " " + r.Level1Approver.LastName : r.Approver != null ? r.Approver.FirstName + " " + r.Approver.LastName : null;
+        if (r.Status == ApprovalStatus.Rejected)
+            return r.Approver != null ? r.Approver.FirstName + " " + r.Approver.LastName : null;
+        if (r.Status == ApprovalStatus.Pending)
+        {
+            var supervisorId = await GetDirectSupervisorIdAsync(r.EmployeeId);
+            if (!supervisorId.HasValue) return null;
+            var emp = await _db.Employees.FindAsync(supervisorId.Value);
+            return emp != null ? emp.FirstName + " " + emp.LastName : null;
+        }
+        if (r.Status == ApprovalStatus.PendingLevel2 && r.Level1ApproverId.HasValue)
+        {
+            var supervisorId = await GetDirectSupervisorIdAsync(r.Level1ApproverId.Value);
+            if (!supervisorId.HasValue) return null;
+            var emp = await _db.Employees.FindAsync(supervisorId.Value);
+            return emp != null ? emp.FirstName + " " + emp.LastName : null;
+        }
+        return null;
+    }
+
+    // ───── Leave Types ─────
+
+    public async Task<List<LeaveTypeDto>> GetLeaveTypesAsync()
+    {
+        return await _db.Set<LeaveType>()
+            .OrderBy(t => t.Name)
+            .Select(t => new LeaveTypeDto
+            {
+                Id = t.Id, Name = t.Name, Code = t.Code, Description = t.Description,
+                DefaultDaysPerYear = t.DefaultDaysPerYear, IsPaid = t.IsPaid, IsActive = t.IsActive
+            })
+            .ToListAsync();
+    }
+
+    public async Task<LeaveTypeDto> CreateLeaveTypeAsync(CreateLeaveTypeDto dto)
+    {
+        var entity = new LeaveType
+        {
+            Name = dto.Name, Code = dto.Code, Description = dto.Description,
+            DefaultDaysPerYear = dto.DefaultDaysPerYear, IsPaid = dto.IsPaid, IsActive = dto.IsActive,
+        };
+        _db.Set<LeaveType>().Add(entity);
+        await _db.SaveChangesAsync();
+        return new LeaveTypeDto { Id = entity.Id, Name = entity.Name, Code = entity.Code, Description = entity.Description, DefaultDaysPerYear = entity.DefaultDaysPerYear, IsPaid = entity.IsPaid, IsActive = entity.IsActive };
+    }
+
+    public async Task<LeaveTypeDto?> UpdateLeaveTypeAsync(Guid id, UpdateLeaveTypeDto dto)
+    {
+        var entity = await _db.Set<LeaveType>().FindAsync(id);
+        if (entity is null) return null;
+        entity.Name = dto.Name; entity.Code = dto.Code; entity.Description = dto.Description;
+        entity.DefaultDaysPerYear = dto.DefaultDaysPerYear; entity.IsPaid = dto.IsPaid; entity.IsActive = dto.IsActive;
+        await _db.SaveChangesAsync();
+        return new LeaveTypeDto { Id = entity.Id, Name = entity.Name, Code = entity.Code, Description = entity.Description, DefaultDaysPerYear = entity.DefaultDaysPerYear, IsPaid = entity.IsPaid, IsActive = entity.IsActive };
+    }
+
+    public async Task<bool> DeleteLeaveTypeAsync(Guid id)
+    {
+        var entity = await _db.Set<LeaveType>().FindAsync(id);
+        if (entity is null) return false;
+        entity.IsDeleted = true;
+        await _db.SaveChangesAsync();
+        return true;
+    }
+
+    // ───── Leave Policies ─────
+
+    public async Task<List<LeavePolicyDto>> GetLeavePoliciesAsync()
+    {
+        return await _db.Set<LeavePolicy>()
+            .Include(p => p.LeaveType)
+            .OrderBy(p => p.Name)
+            .Select(p => new LeavePolicyDto
+            {
+                Id = p.Id, Name = p.Name, Description = p.Description,
+                MaxDaysPerYear = p.MaxDaysPerYear, AllowCarryForward = p.AllowCarryForward,
+                MaxCarryForwardDays = p.MaxCarryForwardDays, AllowEncashment = p.AllowEncashment,
+                RequiresApproval = p.RequiresApproval, LeaveTypeId = p.LeaveTypeId,
+                LeaveTypeName = p.LeaveType.Name,
+            })
+            .ToListAsync();
+    }
+
+    public async Task<LeavePolicyDto> CreateLeavePolicyAsync(CreateLeavePolicyDto dto)
+    {
+        var entity = new LeavePolicy
+        {
+            Name = dto.Name, Description = dto.Description, MaxDaysPerYear = dto.MaxDaysPerYear,
+            AllowCarryForward = dto.AllowCarryForward, MaxCarryForwardDays = dto.MaxCarryForwardDays,
+            AllowEncashment = dto.AllowEncashment, RequiresApproval = dto.RequiresApproval,
+            LeaveTypeId = dto.LeaveTypeId,
+        };
+        _db.Set<LeavePolicy>().Add(entity);
+        await _db.SaveChangesAsync();
+        var lt = await _db.Set<LeaveType>().FindAsync(entity.LeaveTypeId);
+        return new LeavePolicyDto
+        {
+            Id = entity.Id, Name = entity.Name, Description = entity.Description,
+            MaxDaysPerYear = entity.MaxDaysPerYear, AllowCarryForward = entity.AllowCarryForward,
+            MaxCarryForwardDays = entity.MaxCarryForwardDays, AllowEncashment = entity.AllowEncashment,
+            RequiresApproval = entity.RequiresApproval, LeaveTypeId = entity.LeaveTypeId,
+            LeaveTypeName = lt?.Name ?? "",
+        };
+    }
+
+    public async Task<LeavePolicyDto?> UpdateLeavePolicyAsync(Guid id, UpdateLeavePolicyDto dto)
+    {
+        var entity = await _db.Set<LeavePolicy>().FindAsync(id);
+        if (entity is null) return null;
+        entity.Name = dto.Name; entity.Description = dto.Description; entity.MaxDaysPerYear = dto.MaxDaysPerYear;
+        entity.AllowCarryForward = dto.AllowCarryForward; entity.MaxCarryForwardDays = dto.MaxCarryForwardDays;
+        entity.AllowEncashment = dto.AllowEncashment; entity.RequiresApproval = dto.RequiresApproval;
+        entity.LeaveTypeId = dto.LeaveTypeId;
+        await _db.SaveChangesAsync();
+        var lt = await _db.Set<LeaveType>().FindAsync(entity.LeaveTypeId);
+        return new LeavePolicyDto
+        {
+            Id = entity.Id, Name = entity.Name, Description = entity.Description,
+            MaxDaysPerYear = entity.MaxDaysPerYear, AllowCarryForward = entity.AllowCarryForward,
+            MaxCarryForwardDays = entity.MaxCarryForwardDays, AllowEncashment = entity.AllowEncashment,
+            RequiresApproval = entity.RequiresApproval, LeaveTypeId = entity.LeaveTypeId,
+            LeaveTypeName = lt?.Name ?? "",
+        };
+    }
+
+    public async Task<bool> DeleteLeavePolicyAsync(Guid id)
+    {
+        var entity = await _db.Set<LeavePolicy>().FindAsync(id);
+        if (entity is null) return false;
+        entity.IsDeleted = true;
+        await _db.SaveChangesAsync();
+        return true;
+    }
+
+    // ───── Leave Balances ─────
+
+    private static string GetPeriodLabel(LeaveBalance b)
+    {
+        if (b.PeriodStart.HasValue && b.PeriodEnd.HasValue)
+            return $"{b.PeriodStart.Value:d MMM yyyy} – {b.PeriodEnd.Value:d MMM yyyy}";
+        return b.Year.ToString();
+    }
+
+    private static LeaveBalanceDto MapLeaveBalanceToDto(LeaveBalance b, int carryAvailabilityMonths, DateTime asOfDate)
+    {
+        var storedCf = b.CarriedForward;
+        var opening = Math.Max(b.BroughtForwardDays, storedCf);
+        var effectiveCf = storedCf;
+        if (storedCf > 0 && IsCarryForwardWindowClosedAsOf(b, carryAvailabilityMonths, asOfDate))
+            effectiveCf = Math.Min(storedCf, Math.Max(0, b.Used - b.Entitled));
+
+        return new LeaveBalanceDto
+        {
+            Id = b.Id,
+            LeaveTypeId = b.LeaveTypeId,
+            LeaveTypeName = b.LeaveType.Name,
+            Year = b.Year,
+            PeriodStart = b.PeriodStart,
+            PeriodEnd = b.PeriodEnd,
+            PeriodLabel = GetPeriodLabel(b),
+            Entitled = b.Entitled,
+            Used = b.Used,
+            CarriedForward = effectiveCf,
+            BroughtForwardDays = opening,
+            Remaining = b.Entitled + effectiveCf - b.Used,
+        };
+    }
+
+    private static bool EnsureBroughtForwardOpeningRecorded(LeaveBalance b)
+    {
+        if (b.CarriedForward <= 0 || b.BroughtForwardDays >= b.CarriedForward)
+            return false;
+        b.BroughtForwardDays = b.CarriedForward;
+        return true;
+    }
+
+    private static bool PeriodOverlaps(DateTime startA, DateTime endA, DateTime startB, DateTime endB)
+        => startA <= endB && startB <= endA;
+
+    public async Task<List<LeaveBalanceDto>> GetEmployeeBalancesAsync(Guid employeeId, int year, DateTime? asOfDate = null)
+    {
+        var yearStart = new DateTime(year, 1, 1);
+        var yearEnd = new DateTime(year, 12, 31);
+        var list = await _db.Set<LeaveBalance>()
+            .Include(b => b.LeaveType)
+            .Where(b => b.EmployeeId == employeeId && (
+                (b.PeriodStart == null && b.Year == year) ||
+                (b.PeriodStart != null && b.PeriodEnd != null && b.PeriodStart <= yearEnd && b.PeriodEnd >= yearStart)))
+            .ToListAsync();
+        var av = await GetCarryForwardAvailabilityMonthsAsync();
+        var asOf = (asOfDate ?? _clock.Now).Date;
+        await ForfeitExpiredCarryOnTrackedBalancesAsync(list, asOf, av);
+        return list.Select(b => MapLeaveBalanceToDto(b, av, asOf)).ToList();
+    }
+
+    public async Task<List<LeaveBalanceSummaryDto>> GetBalanceSummaryAsync(int year, DateTime? asOfDate = null)
+    {
+        var yearStart = new DateTime(year, 1, 1);
+        var yearEnd = new DateTime(year, 12, 31);
+        var employees = await _db.Set<Employee>()
+            .Where(e => !e.IsDeleted)
+            .OrderBy(e => e.FirstName)
+            .Select(e => new { e.Id, e.FirstName, e.LastName, e.EmployeeCode })
+            .ToListAsync();
+
+        var balances = await _db.Set<LeaveBalance>()
+            .Include(b => b.LeaveType)
+            .Where(b => (b.PeriodStart == null && b.Year == year) ||
+                (b.PeriodStart != null && b.PeriodEnd != null && b.PeriodStart <= yearEnd && b.PeriodEnd >= yearStart))
+            .ToListAsync();
+
+        var av = await GetCarryForwardAvailabilityMonthsAsync();
+        var asOf = (asOfDate ?? _clock.Now).Date;
+        await ForfeitExpiredCarryOnTrackedBalancesAsync(balances, asOf, av);
+
+        return employees.Select(e => new LeaveBalanceSummaryDto
+        {
+            EmployeeId = e.Id,
+            EmployeeName = $"{e.FirstName} {e.LastName}",
+            EmployeeCode = e.EmployeeCode,
+            Balances = balances.Where(b => b.EmployeeId == e.Id).Select(b => MapLeaveBalanceToDto(b, av, asOf)).ToList(),
+        }).Where(s => s.Balances.Count > 0).ToList();
+    }
+
+    public async Task<LeaveBalanceDto> CreateLeaveBalanceAsync(CreateLeaveBalanceDto dto)
+    {
+        var employee = await _db.Employees.FirstOrDefaultAsync(e => e.Id == dto.EmployeeId && !e.IsDeleted);
+        if (employee is null)
+            throw new InvalidOperationException("Employee not found.");
+        var leaveType = await _db.Set<LeaveType>().FirstOrDefaultAsync(lt => lt.Id == dto.LeaveTypeId && !lt.IsDeleted);
+        if (leaveType is null)
+            throw new InvalidOperationException("Leave type not found.");
+
+        DateTime periodStart;
+        DateTime periodEnd;
+        int year;
+        if (dto.PeriodStart.HasValue && dto.PeriodEnd.HasValue)
+        {
+            periodStart = dto.PeriodStart.Value.Date;
+            periodEnd = dto.PeriodEnd.Value.Date;
+            if (periodStart > periodEnd)
+                throw new InvalidOperationException("Period start must be before or equal to period end.");
+            year = periodStart.Year;
+        }
+        else if (dto.Year.HasValue && dto.Year.Value >= 2000 && dto.Year.Value <= 2100)
+        {
+            year = dto.Year.Value;
+            periodStart = new DateTime(year, 1, 1);
+            periodEnd = new DateTime(year, 12, 31);
+        }
+        else
+            throw new InvalidOperationException("Either Year or both Period start and end dates are required.");
+
+        var existing = await _db.Set<LeaveBalance>()
+            .Where(b => b.EmployeeId == dto.EmployeeId && b.LeaveTypeId == dto.LeaveTypeId)
+            .ToListAsync();
+        foreach (var b in existing)
+        {
+            var exStart = b.PeriodStart ?? new DateTime(b.Year, 1, 1);
+            var exEnd = b.PeriodEnd ?? new DateTime(b.Year, 12, 31);
+            if (PeriodOverlaps(periodStart, periodEnd, exStart, exEnd))
+                throw new InvalidOperationException($"A balance for this leave type already exists for an overlapping period. Use Edit to update it.");
+        }
+
+        var balance = new LeaveBalance
+        {
+            EmployeeId = dto.EmployeeId,
+            LeaveTypeId = dto.LeaveTypeId,
+            Year = year,
+            PeriodStart = periodStart,
+            PeriodEnd = periodEnd,
+            Entitled = dto.Entitled,
+            Used = dto.Used,
+            CarriedForward = dto.CarriedForward,
+            BroughtForwardDays = dto.CarriedForward,
+        };
+        _db.Set<LeaveBalance>().Add(balance);
+        await _db.SaveChangesAsync();
+
+        var created = await _db.Set<LeaveBalance>().Include(b => b.LeaveType).FirstAsync(b => b.Id == balance.Id);
+        var av = await GetCarryForwardAvailabilityMonthsAsync();
+        return MapLeaveBalanceToDto(created, av, _clock.Now.Date);
+    }
+
+    public async Task<LeaveBalanceDto?> UpdateLeaveBalanceAsync(Guid id, UpdateLeaveBalanceDto dto)
+    {
+        var balance = await _db.Set<LeaveBalance>().Include(b => b.LeaveType).FirstOrDefaultAsync(b => b.Id == id);
+        if (balance is null) return null;
+        balance.Entitled = dto.Entitled;
+        balance.Used = dto.Used;
+        balance.CarriedForward = dto.CarriedForward;
+        balance.BroughtForwardDays = Math.Max(balance.BroughtForwardDays, dto.CarriedForward);
+        await _db.SaveChangesAsync();
+        var av = await GetCarryForwardAvailabilityMonthsAsync();
+        return MapLeaveBalanceToDto(balance, av, _clock.Now.Date);
+    }
+
+    /// <summary>
+    /// Processes leave carry forward from one year to the next. Run at the beginning of a new year.
+    /// Carry cap: leave policy (allow carry) when set; else leave type default days/year; else all remaining (so balances without policies still move forward).
+    /// </summary>
+    public async Task<CarryForwardResult> ProcessCarryForwardAsync(int fromYear, int toYear, IReadOnlySet<Guid>? onlyEmployeeIds = null)
+    {
+        if (toYear != fromYear + 1)
+            throw new InvalidOperationException("Carry forward is only allowed from one year to the next (e.g. 2025 → 2026).");
+
+        if (onlyEmployeeIds is not null && onlyEmployeeIds.Count == 0)
+            return new CarryForwardResult { FromYear = fromYear, ToYear = toYear, BalancesProcessed = 0, BalancesUpdated = 0, BalancesCreated = 0, TotalDaysCarried = 0, InfoMessage = "No employees selected for carry forward." };
+
+        // Per–leave-type cap from policy (when configured).
+        var policyRows = await _db.Set<LeavePolicy>()
+            .Where(p => !p.IsDeleted && p.AllowCarryForward)
+            .ToListAsync();
+
+        var policyByLeaveType = new Dictionary<Guid, int>();
+        foreach (var g in policyRows.GroupBy(p => p.LeaveTypeId))
+        {
+            var p = g.OrderByDescending(x => x.MaxCarryForwardDays).First();
+            var cap = p.MaxCarryForwardDays > 0 ? p.MaxCarryForwardDays : p.MaxDaysPerYear;
+            if (cap > 0)
+                policyByLeaveType[p.LeaveTypeId] = cap;
+        }
+
+        // Same year resolution as GetBalanceSummaryAsync / GetEmployeeBalancesAsync: calendar year overlap, not b.Year == fromYear only.
+        // Include all active leave types (not only those with a carry policy) so carry works for balances that have no policy row yet.
+        var fromYearStart = new DateTime(fromYear, 1, 1);
+        var fromYearEnd = new DateTime(fromYear, 12, 31);
+        var fromBalances = await _db.Set<LeaveBalance>()
+            .Include(b => b.LeaveType)
+            .Where(b => !b.IsDeleted
+                && b.LeaveType != null
+                && !b.LeaveType.IsDeleted
+                && ((b.PeriodStart == null && b.Year == fromYear) ||
+                    (b.PeriodStart != null && b.PeriodEnd != null && b.PeriodStart <= fromYearEnd && b.PeriodEnd >= fromYearStart)))
+            .ToListAsync();
+
+        if (onlyEmployeeIds is not null)
+            fromBalances = fromBalances.Where(b => onlyEmployeeIds.Contains(b.EmployeeId)).ToList();
+
+        int created = 0, updated = 0;
+        decimal totalCarried = 0;
+        var anyUsedOpenRemainingCap = false;
+
+        var toYearStart = new DateTime(toYear, 1, 1);
+        var toYearEnd = new DateTime(toYear, 12, 31);
+
+        foreach (var fromBal in fromBalances)
+        {
+            var maxCarry = GetMaxCarryableDays(fromBal, policyByLeaveType, out var usedOpenRemaining);
+            if (usedOpenRemaining) anyUsedOpenRemainingCap = true;
+
+            var remaining = fromBal.Entitled + fromBal.CarriedForward - fromBal.Used;
+            if (remaining <= 0) continue;
+
+            var carryDays = Math.Min(remaining, maxCarry);
+            if (carryDays <= 0) continue;
+
+            var toBalance = await _db.Set<LeaveBalance>()
+                .Where(b => b.EmployeeId == fromBal.EmployeeId
+                    && b.LeaveTypeId == fromBal.LeaveTypeId
+                    && !b.IsDeleted
+                    && ((b.PeriodStart == null && b.Year == toYear)
+                        || (b.PeriodStart != null && b.PeriodEnd != null && b.PeriodStart <= toYearEnd && b.PeriodEnd >= toYearStart)))
+                .OrderBy(b => b.Year)
+                .ThenBy(b => b.Id)
+                .FirstOrDefaultAsync();
+
+            if (toBalance != null)
+            {
+                toBalance.CarriedForward = carryDays;
+                toBalance.BroughtForwardDays = carryDays;
+                updated++;
+            }
+            else
+            {
+                _db.Set<LeaveBalance>().Add(new LeaveBalance
+                {
+                    EmployeeId = fromBal.EmployeeId,
+                    LeaveTypeId = fromBal.LeaveTypeId,
+                    Year = toYear,
+                    PeriodStart = toYearStart,
+                    PeriodEnd = toYearEnd,
+                    Entitled = 0,
+                    Used = 0,
+                    CarriedForward = carryDays,
+                    BroughtForwardDays = carryDays,
+                });
+                created++;
+            }
+            totalCarried += carryDays;
+        }
+
+        await _db.SaveChangesAsync();
+
+        string? info = null;
+        if (fromBalances.Count == 0)
+            info = "No source-year leave balances were found for the selected year and employees. Add leave balances (Leave Balances / assign) for the source year first.";
+        else if (totalCarried == 0)
+            info = "Source rows were found, but every one had 0 days remaining (nothing unused to move).";
+        if (anyUsedOpenRemainingCap && totalCarried > 0)
+            info = (string.IsNullOrEmpty(info) ? "" : info + " ") + "Some amounts used the full remaining balance (no carry policy and leave type default days is 0). Add a policy with 'Allow carry forward' to set explicit caps per leave type.";
+
+        return new CarryForwardResult
+        {
+            FromYear = fromYear,
+            ToYear = toYear,
+            BalancesProcessed = fromBalances.Count,
+            BalancesUpdated = updated,
+            BalancesCreated = created,
+            TotalDaysCarried = totalCarried,
+            InfoMessage = string.IsNullOrWhiteSpace(info) ? null : info.Trim(),
+        };
+    }
+
+    /// <summary>Max days that may move in one run: policy cap, else leave type default per year, else all remaining (no artificial cap).</summary>
+    private static decimal GetMaxCarryableDays(LeaveBalance fromBal, IReadOnlyDictionary<Guid, int> policyByLeaveType, out bool usedOpenRemainingCap)
+    {
+        usedOpenRemainingCap = false;
+        if (policyByLeaveType.TryGetValue(fromBal.LeaveTypeId, out var pcap) && pcap > 0)
+            return pcap;
+        var d = fromBal.LeaveType?.DefaultDaysPerYear ?? 0;
+        if (d > 0) return d;
+        usedOpenRemainingCap = true;
+        return 9999m;
+    }
+
+    public async Task<CarryForwardAvailabilitySettingsDto> GetCarryForwardAvailabilitySettingsAsync()
+    {
+        var months = await GetCarryForwardAvailabilityMonthsAsync();
+        var desc = months >= 12
+            ? "Carry-forward days may be used for the full 12 months of the balance period."
+            : "Carried-from days on a balance may only be used for leave with a start date in the first " + months
+              + " month(s) of that balance period (for a full calendar year, from 1 January). "
+              + "After that window, new requests are limited to standard entitlement (excluding the carried amount).";
+        var (intro, points) = await GetCarryForwardNarrativeDisplayAsync();
+        return new CarryForwardAvailabilitySettingsDto
+        {
+            AvailabilityMonths = months,
+            WindowDescription = desc,
+            NarrativeIntro = intro,
+            NarrativePoints = points,
+        };
+    }
+
+    public async Task<CarryForwardAvailabilitySettingsDto> SetCarryForwardAvailabilitySettingsAsync(UpdateCarryForwardAvailabilitySettingsDto dto)
+    {
+        var m = Math.Clamp(dto.AvailabilityMonths, 1, 12);
+        await _systemSettings.SetAsync(CarryForwardAvailabilityMonthsKey, m.ToString());
+        if (dto.NarrativeIntro is not null || dto.NarrativePoints is not null)
+        {
+            var (defIntro, defPointArr) = GetDefaultCarryForwardNarrative();
+            var (curIntro, curPl) = await GetCarryForwardNarrativeDisplayAsync();
+            var intro = dto.NarrativeIntro is not null
+                ? (string.IsNullOrWhiteSpace(dto.NarrativeIntro) ? defIntro : dto.NarrativeIntro.Trim())
+                : curIntro;
+            var outPoints = new List<string>(3);
+            for (var i = 0; i < 3; i++)
+            {
+                if (dto.NarrativePoints is not null && i < dto.NarrativePoints.Length)
+                {
+                    var s = (dto.NarrativePoints[i] ?? "").Trim();
+                    outPoints.Add(string.IsNullOrEmpty(s) ? defPointArr[i] : s);
+                }
+                else
+                {
+                    outPoints.Add(curPl[i]);
+                }
+            }
+            var payload = JsonSerializer.Serialize(
+                new CarryNarrativeStored { Intro = intro, Points = outPoints },
+                CarryNarrativeJsonOptions);
+            await _systemSettings.SetAsync(CarryForwardNarrativeKey, payload);
+        }
+        return await GetCarryForwardAvailabilitySettingsAsync();
+    }
+
+    private static readonly JsonSerializerOptions CarryNarrativeJsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+
+    private static (string intro, string[] points) GetDefaultCarryForwardNarrative() =>
+    (
+        "Not a separate leave type — unused days from a completed balance year can be moved into the next year for leave types that your policy allows (for example annual leave), up to the limits you set.",
+        new[]
+        {
+            "In Leave → Policies, enable Allow carry forward and set Max carry forward days (and max days per year) for that leave type.",
+            "At the start of a new year, use Leave → Carry Forward to run the process: remaining days (within policy limits) are written to the new year as carried forward on the balance.",
+            "Carried days are then used with the same balance, subject to that leave type’s policy and approval rules.",
+        }
+    );
+
+    private async Task<(string intro, List<string> points)> GetCarryForwardNarrativeDisplayAsync()
+    {
+        var (defIntro, defArr) = GetDefaultCarryForwardNarrative();
+        var defPoints = defArr.ToList();
+        var raw = await _systemSettings.GetAsync(CarryForwardNarrativeKey);
+        if (string.IsNullOrWhiteSpace(raw))
+            return (defIntro, defPoints);
+        try
+        {
+            var s = JsonSerializer.Deserialize<CarryNarrativeStored>(raw, new JsonSerializerOptions
+            {
+                PropertyNameCaseInsensitive = true,
+                ReadCommentHandling = JsonCommentHandling.Disallow,
+            });
+            if (s is null)
+                return (defIntro, defPoints);
+            var intro = string.IsNullOrWhiteSpace(s.Intro) ? defIntro : s.Intro;
+            var pts = new List<string>(3);
+            for (var i = 0; i < 3; i++)
+            {
+                if (s.Points != null && i < s.Points.Count && !string.IsNullOrWhiteSpace(s.Points[i]))
+                    pts.Add(s.Points[i]!);
+                else
+                    pts.Add(defPoints[i]);
+            }
+            return (intro, pts);
+        }
+        catch
+        {
+            return (defIntro, defPoints);
+        }
+    }
+
+    private sealed class CarryNarrativeStored
+    {
+        public string? Intro { get; set; }
+        public List<string>? Points { get; set; }
+    }
+
+    private async Task<int> GetCarryForwardAvailabilityMonthsAsync()
+    {
+        var raw = await _systemSettings.GetAsync(CarryForwardAvailabilityMonthsKey);
+        if (string.IsNullOrWhiteSpace(raw) || !int.TryParse(raw, out var m) || m < 1) m = 3;
+        return Math.Clamp(m, 1, 12);
+    }
+
+    /// <summary>Last day (inclusive) of the “use carried-forward” window for this balance, using the first N months from the period (or year) start.</summary>
+    private static DateTime GetCarryForwardWindowEndInclusive(LeaveBalance balance, int months)
+    {
+        var start = balance.PeriodStart.HasValue
+            ? balance.PeriodStart.Value.Date
+            : new DateTime(balance.Year, 1, 1);
+        var end = start.AddMonths(months).AddDays(-1);
+        if (balance.PeriodEnd.HasValue)
+        {
+            var cap = balance.PeriodEnd.Value.Date;
+            if (end > cap) end = cap;
+        }
+        return end;
+    }
+
+    private static bool IsCarryForwardWindowClosedAsOf(LeaveBalance balance, int months, DateTime asOfDate)
+    {
+        var end = GetCarryForwardWindowEndInclusive(balance, months);
+        return asOfDate.Date > end.Date;
+    }
+
+    /// <summary>
+    /// When the use window has passed, any carried-forward days that were not used (could not be attributed
+    /// to <see cref="LeaveBalance.Used"/> in excess of <see cref="LeaveBalance.Entitled"/>) are removed.
+    /// Remaining "carry" stored on the line reflects only the part that explains use above entitlement, so totals stay non-negative.
+    /// </summary>
+    private static bool TryForfeitCarryAfterWindowEnded(LeaveBalance b, int avMonths, DateTime asOfDate, out decimal previousCarriedForward)
+    {
+        previousCarriedForward = b.CarriedForward;
+        if (b.CarriedForward <= 0) return false;
+        if (!IsCarryForwardWindowClosedAsOf(b, avMonths, asOfDate)) return false;
+        var newCf = Math.Min(b.CarriedForward, Math.Max(0, b.Used - b.Entitled));
+        if (newCf == b.CarriedForward) return false;
+        b.CarriedForward = newCf;
+        return true;
+    }
+
+    private async Task ForfeitExpiredCarryOnTrackedBalancesAsync(List<LeaveBalance> balances, DateTime asOfDate, int carryAvailabilityMonths)
+    {
+        var any = false;
+        foreach (var b in balances)
+        {
+            if (EnsureBroughtForwardOpeningRecorded(b))
+                any = true;
+        }
+        foreach (var b in balances)
+        {
+            if (TryForfeitCarryAfterWindowEnded(b, carryAvailabilityMonths, asOfDate, out var _))
+                any = true;
+        }
+        if (any)
+        {
+            await _db.SaveChangesAsync();
+            _logger.LogInformation("Saved carry-forward opening/forfeits for at least one balance in this batch.");
+        }
+    }
+
+    private static bool IsInCarryForwardUseWindow(DateTime requestStart, LeaveBalance balance, int months)
+    {
+        if (months >= 12) return true;
+        var end = GetCarryForwardWindowEndInclusive(balance, months);
+        var start = balance.PeriodStart.HasValue
+            ? balance.PeriodStart.Value.Date
+            : new DateTime(balance.Year, 1, 1);
+        return requestStart.Date >= start && requestStart.Date <= end;
+    }
+
+    private static string GetCarryForwardWindowEndDisplay(LeaveBalance balance, int months)
+        => GetCarryForwardWindowEndInclusive(balance, months).ToString("d MMM yyyy");
+
+    // ───── Holidays ─────
+
+    public async Task<List<HolidayDto>> GetHolidaysAsync(int year)
+    {
+        return await _db.Set<Holiday>()
+            .Where(h => h.Year == year)
+            .OrderBy(h => h.Date)
+            .Select(h => new HolidayDto { Id = h.Id, Name = h.Name, Date = h.Date, IsRestricted = h.IsRestricted, Description = h.Description, Year = h.Year })
+            .ToListAsync();
+    }
+
+    public async Task<HolidayDto> CreateHolidayAsync(CreateHolidayDto dto)
+    {
+        var holiday = new Holiday { Name = dto.Name, Date = dto.Date, IsRestricted = dto.IsRestricted, Description = dto.Description, Year = dto.Year };
+        _db.Set<Holiday>().Add(holiday);
+        await _db.SaveChangesAsync();
+        return new HolidayDto { Id = holiday.Id, Name = holiday.Name, Date = holiday.Date, IsRestricted = holiday.IsRestricted, Description = holiday.Description, Year = holiday.Year };
+    }
+
+    public async Task<HolidayDto?> UpdateHolidayAsync(Guid id, UpdateHolidayDto dto)
+    {
+        var entity = await _db.Set<Holiday>().FindAsync(id);
+        if (entity is null) return null;
+        entity.Name = dto.Name; entity.Date = dto.Date; entity.IsRestricted = dto.IsRestricted;
+        entity.Description = dto.Description; entity.Year = dto.Year;
+        await _db.SaveChangesAsync();
+        return new HolidayDto { Id = entity.Id, Name = entity.Name, Date = entity.Date, IsRestricted = entity.IsRestricted, Description = entity.Description, Year = entity.Year };
+    }
+
+    public async Task<bool> DeleteHolidayAsync(Guid id)
+    {
+        var entity = await _db.Set<Holiday>().FindAsync(id);
+        if (entity is null) return false;
+        entity.IsDeleted = true;
+        await _db.SaveChangesAsync();
+        return true;
+    }
+
+    // ───── Calendar ─────
+
+    public async Task<List<CalendarDayDto>> GetCalendarAsync(int month, int year)
+    {
+        var start = new DateTime(year, month, 1, 0, 0, 0, DateTimeKind.Utc);
+        var end = start.AddMonths(1);
+
+        var requests = await _db.Set<LeaveRequest>()
+            .Include(r => r.Employee).Include(r => r.LeaveType)
+            .Where(r => r.Status == ApprovalStatus.Approved && r.StartDate < end && r.EndDate >= start)
+            .ToListAsync();
+
+        var days = new Dictionary<DateTime, CalendarDayDto>();
+        foreach (var r in requests)
+        {
+            for (var d = r.StartDate.Date; d <= r.EndDate.Date; d = d.AddDays(1))
+            {
+                if (d.Month != month || d.Year != year) continue;
+                var key = d.Date;
+                if (!days.ContainsKey(key))
+                    days[key] = new CalendarDayDto { Date = key };
+                days[key].Entries.Add(new CalendarEntryDto
+                {
+                    EmployeeName = $"{r.Employee.FirstName} {r.Employee.LastName}",
+                    LeaveTypeName = r.LeaveType.Name,
+                    Status = r.Status.ToString(),
+                });
+            }
+        }
+
+        return days.Values.OrderBy(d => d.Date).ToList();
+    }
+}

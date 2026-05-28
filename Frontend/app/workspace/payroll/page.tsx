@@ -1,0 +1,1917 @@
+"use client";
+
+import { useState, useEffect, useCallback, useMemo, type FormEvent } from "react";
+import { AppTopbar } from "@/components/navigation/AppTopbar";
+import { apiFetch } from "@/lib/api";
+import { formatDateTime } from "@/lib/date-utils";
+import { DonutMixChart, formatInt, HorizontalCompareBars, WeeklyActivityBars } from "@/lib/workspace-charts";
+import { API_BASE_URL } from "@/config/constants";
+import { Modal } from "@/components/ui/Modal";
+import { Button } from "@/components/ui/Button";
+import { DatePickerField, FormSelect, type FormSelectOption } from "@/components/ui";
+
+interface Component {
+  id: string; name: string; code: string; type: string; category: string;
+  isTaxable: boolean; isStatutory: boolean; isActive: boolean;
+  description?: string; formulaExpression?: string; dependsOnComponentCode?: string;
+  sortOrder: number; isEmployerContribution: boolean;
+}
+
+interface EmpComp {
+  id: string; employeeId: string; employeeName: string; componentId: string;
+  componentName: string; componentCode: string; componentType: string; componentCategory: string;
+  amount: number; currency: string; effectiveFrom: string; effectiveTo?: string; isActive: boolean;
+  batchId?: string;
+}
+
+interface Batch {
+  id: string; batchCode: string; month: number; year: number; status: string;
+  processedAt?: string; approvedBy?: string; employeeCount: number;
+  totalGross: number; totalDeductions: number; totalNet: number; totalEmployerCost: number;
+  notes?: string; selectedCount: number; createdAt: string;
+}
+
+interface StatementLine {
+  id: string; componentId: string; componentName: string; componentCode: string;
+  type: string; amount: number; isEmployerContribution: boolean; sortOrder: number;
+}
+
+interface Statement {
+  id: string; batchId: string; employeeId: string; employeeName: string;
+  employeeCode?: string; department?: string; month: number; year: number;
+  basicPay: number; totalEarnings: number; totalDeductions: number;
+  grossPay: number; netPay: number; employerCost: number; status: string;
+  lines?: StatementLine[];
+}
+
+interface Revision {
+  id: string; employeeId: string; employeeName: string; revisionType: string;
+  currentSalary: number; proposedSalary: number; changePercentage: number;
+  justification?: string; status: string; effectiveDate: string;
+  approvedBy?: string; approvedAt?: string; remarks?: string;
+}
+
+interface Employee { id: string; firstName: string; lastName: string; employeeCode: string; }
+interface EligibleEmployee { id: string; firstName: string; lastName: string; employeeCode: string; department: string; grade: string; location: string; }
+interface Settings { epfEmployeeRate: number; epfEmployerRate: number; etfEmployerRate: number; }
+interface PagedResult<T> { items: T[]; totalCount: number; page: number; pageSize: number; }
+
+const TABS = ["Dashboard", "Components", "Employee Salary", "Variable Entry", "Payroll Run", "Pay Slips", "Settings"] as const;
+type Tab = typeof TABS[number];
+const MONTHS = ["January","February","March","April","May","June","July","August","September","October","November","December"];
+
+const MONTH_NUMBER_OPTS: FormSelectOption[] = MONTHS.map((m, i) => ({ value: String(i + 1), label: m }));
+
+const PAYROLL_COMPONENT_TYPE_OPTS: FormSelectOption[] = [
+  { value: "Earning", label: "Earning" },
+  { value: "Deduction", label: "Deduction" },
+  { value: "StatutoryDeduction", label: "Statutory Deduction" },
+  { value: "StatutoryContribution", label: "Statutory Contribution" },
+];
+
+const PAYROLL_COMPONENT_CATEGORY_OPTS: FormSelectOption[] = [
+  { value: "Fixed", label: "Fixed" },
+  { value: "Variable", label: "Variable" },
+  { value: "Statutory", label: "Statutory" },
+  { value: "OneTime", label: "One Time" },
+];
+
+const YES_NO_TF_OPTS: FormSelectOption[] = [
+  { value: "false", label: "No" },
+  { value: "true", label: "Yes" },
+];
+
+const ACTIVE_STATUS_OPTS: FormSelectOption[] = [
+  { value: "true", label: "Active" },
+  { value: "false", label: "Inactive" },
+];
+
+const fmt = (n: number) => n.toLocaleString("en-LK", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+const inputCls = "w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none transition focus:border-blue-400 focus:ring-2 focus:ring-blue-100";
+const labelCls = "mb-1 block text-xs font-medium text-slate-500";
+const badgeCls: Record<string, string> = {
+  Draft: "bg-slate-100 text-slate-600",
+  Calculated: "bg-blue-50 text-blue-600",
+  Reviewed: "bg-indigo-50 text-indigo-600",
+  Approved: "bg-green-50 text-green-700",
+  Finalized: "bg-emerald-50 text-emerald-700",
+  Cancelled: "bg-red-50 text-red-600",
+  Pending: "bg-amber-50 text-amber-600",
+  Rejected: "bg-red-50 text-red-600",
+};
+
+export default function PayrollPage() {
+  const [tab, setTab] = useState<Tab>("Dashboard");
+
+  return (
+    <>
+      <AppTopbar
+        title="Payroll & Compensation"
+        subtitle="Manage compensation components, run monthly payroll, and view pay slips."
+      />
+
+      <div className="mt-6 mb-6 flex flex-wrap gap-2 overflow-x-auto pb-1">
+        {TABS.map((t) => (
+          <button
+            key={t}
+            type="button"
+            onClick={() => setTab(t)}
+            className={`whitespace-nowrap rounded-xl border px-3.5 py-2.5 text-xs font-semibold transition sm:px-4 sm:text-sm ${
+              tab === t
+                ? "border-slate-300 bg-white text-slate-900 shadow-sm"
+                : "border-slate-200/90 bg-slate-50 text-slate-600 hover:border-slate-300 hover:bg-white"
+            }`}
+          >
+            {t}
+          </button>
+        ))}
+      </div>
+
+      {tab === "Dashboard" && <DashboardTab onOpenTab={setTab} />}
+      {tab === "Components" && <ComponentsTab />}
+      {tab === "Employee Salary" && <EmployeeSalaryTab />}
+      {tab === "Variable Entry" && <VariableEntryTab />}
+      {tab === "Payroll Run" && <PayrollRunTab />}
+      {tab === "Pay Slips" && <PayStatementsTab />}
+      {tab === "Settings" && <SettingsTab />}
+    </>
+  );
+}
+
+/* ═══════════════════════════ DASHBOARD ═══════════════════════════ */
+
+function payrollBatchStatusColor(status: string): string {
+  const u = status.toLowerCase();
+  if (u.includes("draft")) return "#94a3b8";
+  if (u.includes("calculat")) return "#3b82f6";
+  if (u.includes("review")) return "#6366f1";
+  if (u.includes("approv")) return "#22c55e";
+  if (u.includes("final")) return "#059669";
+  if (u.includes("cancel") || u.includes("reject")) return "#ef4444";
+  return "#64748b";
+}
+
+function DashboardTab({ onOpenTab }: { onOpenTab: (t: Tab) => void }) {
+  const [batches, setBatches] = useState<Batch[]>([]);
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    Promise.all([
+      apiFetch<PagedResult<Batch>>("/api/payroll/batches?pageSize=8"),
+      apiFetch<Settings>("/api/payroll/settings"),
+    ])
+      .then(([b, s]) => {
+        const items = (b.items ?? []).slice().sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        setBatches(items);
+        setSettings(s);
+      })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, []);
+
+  const latest = batches[0] ?? null;
+
+  const latestBreakdown = useMemo(() => {
+    if (!latest) return [];
+    return [
+      { label: "Gross pay", value: Math.round(Number(latest.totalGross)), color: "#3b82f6" },
+      { label: "Deductions", value: Math.round(Number(latest.totalDeductions)), color: "#f97316" },
+      { label: "Net pay", value: Math.round(Number(latest.totalNet)), color: "#22c55e" },
+    ];
+  }, [latest]);
+
+  const netTrendBars = useMemo(() => {
+    const sorted = [...batches].sort(
+      (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+    );
+    return sorted.slice(-7).map((b) => ({
+      label: `${MONTHS[b.month - 1]?.slice(0, 3) ?? "?"}`,
+      count: Math.max(0, Math.round(Number(b.totalNet) / 1000)),
+    }));
+  }, [batches]);
+
+  const batchStatusMix = useMemo(() => {
+    const tally = new Map<string, number>();
+    for (const b of batches) {
+      const s = b.status || "Unknown";
+      tally.set(s, (tally.get(s) ?? 0) + 1);
+    }
+    return Array.from(tally.entries())
+      .map(([label, value]) => ({ label, value, color: payrollBatchStatusColor(label) }))
+      .sort((a, b) => b.value - a.value);
+  }, [batches]);
+
+  const timelineItems = useMemo(
+    () =>
+      [...batches]
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+        .slice(0, 8)
+        .map((b) => ({
+          at: b.createdAt,
+          title: `${b.batchCode} · ${b.status}`,
+          body: `${MONTHS[b.month - 1]} ${b.year} · ${formatInt(b.employeeCount)} employees · Net LKR ${fmt(b.totalNet)}`,
+        })),
+    [batches]
+  );
+
+  const kpis = useMemo(() => {
+    if (!latest) {
+      return [
+        { label: "Total gross (latest run)", value: "—", sub: "No batches yet — start a payroll run" },
+        { label: "Total deductions", value: "—", sub: "—" },
+        { label: "Total net pay", value: "—", sub: "—" },
+        { label: "Employees in run", value: "—", sub: "—" },
+      ];
+    }
+    const period = `${MONTHS[latest.month - 1]} ${latest.year}`;
+    return [
+      {
+        label: "Total gross (latest run)",
+        value: `LKR ${fmt(latest.totalGross)}`,
+        sub: `${period} · batch ${latest.batchCode}`,
+      },
+      {
+        label: "Total deductions",
+        value: `LKR ${fmt(latest.totalDeductions)}`,
+        sub: "Statutory and other deductions in latest batch",
+      },
+      {
+        label: "Total net pay",
+        value: `LKR ${fmt(latest.totalNet)}`,
+        sub: "Take-home total for the latest batch",
+      },
+      {
+        label: "Employees in run",
+        value: formatInt(latest.employeeCount),
+        sub: `${formatInt(batches.length)} recent batch${batches.length === 1 ? "" : "es"} loaded`,
+      },
+    ];
+  }, [latest, batches.length]);
+
+  const quickLinks: { tab: Tab; title: string; sub: string }[] = [
+    { tab: "Components", title: "Components", sub: "Earnings, deductions, and formulas" },
+    { tab: "Employee Salary", title: "Employee salary", sub: "Fixed pay and assignments" },
+    { tab: "Variable Entry", title: "Variable entry", sub: "One-off adjustments" },
+    { tab: "Payroll Run", title: "Payroll run", sub: "Calculate and approve cycles" },
+    { tab: "Pay Slips", title: "Pay slips", sub: "Employee payslips and line items" },
+    { tab: "Settings", title: "Settings", sub: "EPF, ETF, and payroll rules" },
+  ];
+
+  if (loading) {
+    return (
+      <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
+        {Array.from({ length: 4 }).map((_, i) => (
+          <div key={i} className="h-28 animate-pulse rounded-2xl border border-slate-200 bg-white p-5 shadow-sm" />
+        ))}
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
+        {kpis.map((kpi) => (
+          <div
+            key={kpi.label}
+            className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md"
+          >
+            <div className="text-xs font-medium uppercase tracking-wider text-slate-500">{kpi.label}</div>
+            <div className="mt-2 text-2xl font-semibold leading-tight text-slate-900 sm:text-3xl">{kpi.value}</div>
+          </div>
+        ))}
+      </div>
+
+      <div className="mt-6 grid gap-6 lg:grid-cols-3">
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div className="mb-3 flex items-center justify-between">
+            <h3 className="text-base font-semibold text-slate-800">Latest run mix</h3>
+          </div>
+          {!latest || latestBreakdown.every((x) => x.value === 0) ? (
+            <p className="py-8 text-center text-sm text-slate-500">No batch totals to chart yet.</p>
+          ) : (
+            <HorizontalCompareBars items={latestBreakdown} />
+          )}
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div className="mb-3 flex items-center justify-between">
+            <h3 className="text-base font-semibold text-slate-800">Net pay trend</h3>
+          </div>
+          {netTrendBars.length === 0 ? (
+            <p className="py-8 text-center text-sm text-slate-500">No batches to plot.</p>
+          ) : (
+            <>
+              <WeeklyActivityBars data={netTrendBars} />
+            </>
+          )}
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div className="mb-3 flex items-center justify-between">
+            <h3 className="text-base font-semibold text-slate-800">Batch status mix</h3>
+          </div>
+          {batchStatusMix.length === 0 ? (
+            <p className="py-8 text-center text-sm text-slate-500">No status distribution yet.</p>
+          ) : (
+            <DonutMixChart values={batchStatusMix} />
+          )}
+        </div>
+      </div>
+
+      <div className="mt-6 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+        <div className="mb-3 flex items-center justify-between">
+          <h3 className="text-base font-semibold text-slate-800">EPF / ETF rates</h3>
+        </div>
+        {settings ? (
+          <div className="grid gap-3 sm:grid-cols-3">
+            <div className="rounded-xl border border-slate-200/90 bg-slate-50/80 px-4 py-4 text-center">
+              <div className="text-xs font-medium text-slate-500">EPF (Employee)</div>
+              <div className="mt-1 text-2xl font-bold tabular-nums text-slate-900">{(settings.epfEmployeeRate * 100).toFixed(0)}%</div>
+            </div>
+            <div className="rounded-xl border border-slate-200/90 bg-slate-50/80 px-4 py-4 text-center">
+              <div className="text-xs font-medium text-slate-500">EPF (Employer)</div>
+              <div className="mt-1 text-2xl font-bold tabular-nums text-slate-900">{(settings.epfEmployerRate * 100).toFixed(0)}%</div>
+            </div>
+            <div className="rounded-xl border border-slate-200/90 bg-slate-50/80 px-4 py-4 text-center">
+              <div className="text-xs font-medium text-slate-500">ETF (Employer)</div>
+              <div className="mt-1 text-2xl font-bold tabular-nums text-slate-900">{(settings.etfEmployerRate * 100).toFixed(0)}%</div>
+            </div>
+          </div>
+        ) : (
+          <p className="py-6 text-center text-sm text-slate-500">Settings could not be loaded.</p>
+        )}
+      </div>
+
+      <div className="mt-6 grid gap-6 lg:grid-cols-[1.35fr_1fr]">
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-base font-semibold text-slate-900">Recent batches</h3>
+            </div>
+            <Button className="min-h-0 rounded-lg px-3 py-1.5 text-xs" onClick={() => onOpenTab("Payroll Run")}>
+              Go to run
+            </Button>
+          </div>
+          {batches.length === 0 ? (
+            <EmptyState text="No payroll batches yet." />
+          ) : timelineItems.length === 0 ? (
+            <p className="py-10 text-center text-sm text-slate-500">No timeline rows.</p>
+          ) : (
+            <div className="space-y-2.5">
+              {timelineItems.map((ev, i) => (
+                <div
+                  key={`${ev.at}-${i}`}
+                  className="group grid grid-cols-[88px_1fr] items-start gap-3 rounded-xl border border-slate-200/90 px-3 py-2.5 transition hover:border-slate-300 hover:bg-slate-50/70"
+                >
+                  <div className="pt-0.5 text-[11px] font-medium text-slate-500">{formatDateTime(ev.at)}</div>
+                  <div className="min-w-0">
+                    <div className="mb-0.5 flex items-center gap-2">
+                      <span className="inline-flex h-2 w-2 shrink-0 rounded-full bg-indigo-500" />
+                      <strong className="truncate text-sm text-slate-800">{ev.title}</strong>
+                    </div>
+                    <div className="line-clamp-2 text-sm text-slate-600">{ev.body}</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div className="mb-4">
+            <h3 className="text-base font-semibold text-slate-900">Quick actions</h3>
+          </div>
+          <div className="grid max-h-[min(70vh,28rem)] gap-2.5 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-1">
+            {quickLinks.map((link) => (
+              <button
+                key={link.title}
+                type="button"
+                onClick={() => onOpenTab(link.tab)}
+                className="group rounded-xl border border-slate-200 bg-white px-3.5 py-3 text-left transition hover:-translate-y-0.5 hover:border-slate-300 hover:shadow-sm"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="truncate text-sm font-semibold text-slate-800">{link.title}</div>
+                  </div>
+                  <span className="mt-0.5 shrink-0 text-slate-400 transition group-hover:translate-x-0.5 group-hover:text-slate-700">
+                    →
+                  </span>
+                </div>
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+    </>
+  );
+}
+
+/* ═══════════════════════════ COMPONENTS ═══════════════════════════ */
+
+function ComponentsTab() {
+  const [components, setComponents] = useState<Component[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [showForm, setShowForm] = useState(false);
+  const [editing, setEditing] = useState<Component | null>(null);
+
+  const load = useCallback(() => {
+    setLoading(true);
+    apiFetch<Component[]>("/api/payroll/components").then(setComponents).catch(() => {}).finally(() => setLoading(false));
+  }, []);
+
+  useEffect(() => { load(); }, [load]);
+
+  function handleEdit(c: Component) { setEditing(c); setShowForm(true); }
+  async function handleDelete(id: string) {
+    if (!confirm("Delete this component?")) return;
+    await apiFetch(`/api/payroll/components/${id}`, { method: "DELETE" });
+    load();
+  }
+
+  if (loading) return <Loading />;
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between">
+        <h2 className="text-lg font-semibold text-slate-800">Compensation Components</h2>
+        <Button onClick={() => { setEditing(null); setShowForm(true); }}>+ Add Component</Button>
+      </div>
+
+      {components.length === 0 ? <EmptyState text="No components defined yet. Add your first component." /> : (
+        <div className="overflow-x-auto rounded-xl border border-slate-200">
+          <table className="w-full text-left text-sm">
+            <thead><tr className="border-b bg-slate-50 text-xs text-slate-500">
+              <th className="px-4 py-3 font-medium">Name</th><th className="px-4 py-3 font-medium">Code</th>
+              <th className="px-4 py-3 font-medium">Type</th><th className="px-4 py-3 font-medium">Category</th>
+              <th className="px-4 py-3 font-medium">Tax</th><th className="px-4 py-3 font-medium">Formula</th>
+              <th className="px-4 py-3 font-medium">Order</th><th className="px-4 py-3 font-medium">Status</th>
+              <th className="px-4 py-3 font-medium">Actions</th>
+            </tr></thead>
+            <tbody>
+              {components.map(c => (
+                <tr key={c.id} className="border-b border-slate-50 hover:bg-slate-50/50">
+                  <td className="px-4 py-3 font-medium text-slate-700">{c.name}</td>
+                  <td className="px-4 py-3 font-mono text-xs text-slate-500">{c.code}</td>
+                  <td className="px-4 py-3 text-slate-600">{c.type}</td>
+                  <td className="px-4 py-3 text-slate-600">{c.category}</td>
+                  <td className="px-4 py-3">{c.isTaxable ? <span className="text-amber-600">Taxable</span> : <span className="text-slate-400">No</span>}</td>
+                  <td className="px-4 py-3 font-mono text-xs text-slate-500">{c.formulaExpression || "—"}</td>
+                  <td className="px-4 py-3 text-slate-500">{c.sortOrder}</td>
+                  <td className="px-4 py-3">{c.isActive ? <span className="text-green-600">Active</span> : <span className="text-slate-400">Inactive</span>}</td>
+                  <td className="px-4 py-3">
+                    <div className="flex gap-1">
+                      <button onClick={() => handleEdit(c)} className="rounded px-2 py-1 text-xs text-blue-600 hover:bg-blue-50">Edit</button>
+                      <button onClick={() => handleDelete(c.id)} className="rounded px-2 py-1 text-xs text-red-500 hover:bg-red-50">Delete</button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {showForm && <ComponentFormModal editing={editing} onClose={() => setShowForm(false)} onSaved={load} />}
+    </div>
+  );
+}
+
+function ComponentFormModal({ editing, onClose, onSaved }: { editing: Component | null; onClose: () => void; onSaved: () => void }) {
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
+
+  async function handleSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setError(""); setSubmitting(true);
+    const fd = new FormData(e.currentTarget);
+    const payload = {
+      name: fd.get("name"), code: fd.get("code"), type: fd.get("type"), category: fd.get("category"),
+      isTaxable: fd.get("isTaxable") === "true", isStatutory: fd.get("isStatutory") === "true",
+      description: fd.get("description") || null, formulaExpression: fd.get("formulaExpression") || null,
+      dependsOnComponentCode: fd.get("dependsOnComponentCode") || null,
+      sortOrder: Number(fd.get("sortOrder") || 0),
+      isEmployerContribution: fd.get("isEmployerContribution") === "true",
+      isActive: editing ? fd.get("isActive") === "true" : true,
+    };
+    try {
+      if (editing) {
+        await apiFetch(`/api/payroll/components/${editing.id}`, { method: "PUT", body: JSON.stringify(payload) });
+      } else {
+        await apiFetch("/api/payroll/components", { method: "POST", body: JSON.stringify(payload) });
+      }
+      onSaved(); onClose();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed");
+    } finally { setSubmitting(false); }
+  }
+
+  return (
+    <Modal open onClose={onClose} title={editing ? "Edit Component" : "Add Component"} wide>
+      <form key={editing?.id ?? "new"} onSubmit={handleSubmit} className="space-y-4">
+        {error && <div className="rounded-lg bg-red-50 px-4 py-2 text-sm text-red-600">{error}</div>}
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div><label className={labelCls}>Name *</label><input name="name" required className={inputCls} defaultValue={editing?.name} /></div>
+          <div><label className={labelCls}>Code *</label><input name="code" required className={inputCls} defaultValue={editing?.code} placeholder="e.g. BASIC" /></div>
+          <div><label className={labelCls}>Type *</label>
+            <FormSelect name="type" defaultValue={editing?.type || "Earning"} options={PAYROLL_COMPONENT_TYPE_OPTS} placeholder="Type" />
+          </div>
+          <div><label className={labelCls}>Category *</label>
+            <FormSelect name="category" defaultValue={editing?.category || "Fixed"} options={PAYROLL_COMPONENT_CATEGORY_OPTS} placeholder="Category" />
+          </div>
+          <div><label className={labelCls}>Taxable</label>
+            <FormSelect name="isTaxable" defaultValue={String(editing?.isTaxable ?? false)} options={YES_NO_TF_OPTS} placeholder="—" />
+          </div>
+          <div><label className={labelCls}>Statutory</label>
+            <FormSelect name="isStatutory" defaultValue={String(editing?.isStatutory ?? false)} options={YES_NO_TF_OPTS} placeholder="—" />
+          </div>
+          <div><label className={labelCls}>Employer Contribution</label>
+            <FormSelect name="isEmployerContribution" defaultValue={String(editing?.isEmployerContribution ?? false)} options={YES_NO_TF_OPTS} placeholder="—" />
+          </div>
+          <div><label className={labelCls}>Sort Order</label><input name="sortOrder" type="number" className={inputCls} defaultValue={editing?.sortOrder ?? 0} /></div>
+        </div>
+        <div><label className={labelCls}>Formula Expression</label><input name="formulaExpression" className={inputCls} defaultValue={editing?.formulaExpression ?? ""} placeholder="e.g. BASIC * 0.08" /></div>
+        <div><label className={labelCls}>Depends On Component Code</label><input name="dependsOnComponentCode" className={inputCls} defaultValue={editing?.dependsOnComponentCode ?? ""} /></div>
+        <div><label className={labelCls}>Description</label><textarea name="description" className={inputCls} rows={2} defaultValue={editing?.description ?? ""} /></div>
+        {editing && (
+          <div><label className={labelCls}>Active</label>
+            <FormSelect name="isActive" defaultValue={String(editing.isActive)} options={ACTIVE_STATUS_OPTS} placeholder="—" />
+          </div>
+        )}
+        <div className="flex justify-end gap-3 pt-2">
+          <Button variant="secondary" onClick={onClose} type="button">Cancel</Button>
+          <Button type="submit" disabled={submitting}>{submitting ? "Saving..." : editing ? "Update" : "Create"}</Button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+/* ═══════════════════════ EMPLOYEE SALARY ═══════════════════════ */
+
+interface SalaryEmployee { id: string; firstName: string; lastName: string; employeeCode: string; department: string; grade: string; location: string; }
+
+function EmployeeSalaryTab() {
+  const [allEmployees, setAllEmployees] = useState<SalaryEmployee[]>([]);
+  const [listLoading, setListLoading] = useState(true);
+  const [search, setSearch] = useState("");
+  const [filterDept, setFilterDept] = useState("");
+  const [filterGrade, setFilterGrade] = useState("");
+  const [filterLocation, setFilterLocation] = useState("");
+  const [selectedEmp, setSelectedEmp] = useState<SalaryEmployee | null>(null);
+  const [empComp, setEmpComp] = useState<EmpComp[]>([]);
+  const [components, setComponents] = useState<Component[]>([]);
+  const [compLoading, setCompLoading] = useState(false);
+  const [compTab, setCompTab] = useState<"Fixed" | "Variable">("Fixed");
+  const [showImport, setShowImport] = useState(false);
+  const [batches, setBatches] = useState<Batch[]>([]);
+  const [selectedBatchId, setSelectedBatchId] = useState("");
+
+  useEffect(() => {
+    apiFetch<Component[]>("/api/payroll/components").then(setComponents).catch(() => {});
+    apiFetch<PagedResult<Batch>>("/api/payroll/batches?pageSize=50").then(d => {
+      setBatches(d.items);
+      const draft = d.items.find(b => b.status === "Draft" || b.status === "Calculated");
+      if (draft) setSelectedBatchId(draft.id);
+    }).catch(() => {});
+    setListLoading(true);
+    apiFetch<SalaryEmployee[]>("/api/payroll/active-employees")
+      .then(setAllEmployees).catch(() => {}).finally(() => setListLoading(false));
+  }, []);
+
+  const { departments, grades, locations } = useMemo(() => ({
+    departments: Array.from(new Set(allEmployees.map(e => e.department).filter(Boolean))).sort(),
+    grades: Array.from(new Set(allEmployees.map(e => e.grade).filter(Boolean))).sort(),
+    locations: Array.from(new Set(allEmployees.map(e => e.location).filter(Boolean))).sort(),
+  }), [allEmployees]);
+
+  const salaryDeptFilterOpts = useMemo<FormSelectOption[]>(
+    () => [{ value: "", label: "All Depts" }, ...departments.map((d) => ({ value: d, label: d }))],
+    [departments]
+  );
+  const salaryGradeFilterOpts = useMemo<FormSelectOption[]>(
+    () => [{ value: "", label: "All Grades" }, ...grades.map((g) => ({ value: g, label: g }))],
+    [grades]
+  );
+  const salaryLocationFilterOpts = useMemo<FormSelectOption[]>(
+    () => [{ value: "", label: "All Locations" }, ...locations.map((l) => ({ value: l, label: l }))],
+    [locations]
+  );
+  const empSalaryBatchOpts = useMemo<FormSelectOption[]>(
+    () => [{ value: "", label: "Select Batch…" }, ...batches.map((b) => ({ value: b.id, label: `${b.batchCode} — ${MONTHS[b.month - 1]} ${b.year}` }))],
+    [batches]
+  );
+
+  const filtered = allEmployees.filter(e => {
+    if (filterDept && e.department !== filterDept) return false;
+    if (filterGrade && e.grade !== filterGrade) return false;
+    if (filterLocation && e.location !== filterLocation) return false;
+    if (search) {
+      const q = search.toLowerCase();
+      if (!e.firstName.toLowerCase().includes(q) && !e.lastName.toLowerCase().includes(q)
+        && !e.employeeCode.toLowerCase().includes(q)) return false;
+    }
+    return true;
+  });
+
+  function selectEmployee(emp: SalaryEmployee) {
+    setSelectedEmp(emp);
+    setCompLoading(true);
+    apiFetch<EmpComp[]>(`/api/payroll/compensation/${emp.id}`)
+      .then(setEmpComp).catch(() => {}).finally(() => setCompLoading(false));
+  }
+
+  if (listLoading) return <Loading />;
+
+  return (
+    <div className="flex flex-col gap-6 lg:flex-row lg:gap-8" style={{ minHeight: 500 }}>
+      {/* Employee list */}
+      <div className="w-full shrink-0 space-y-3 rounded-2xl border border-slate-200/90 bg-gradient-to-b from-slate-50/95 to-white p-4 shadow-[0_4px_24px_-8px_rgba(15,23,42,0.08)] lg:w-[340px]">
+        <input
+          className={
+            inputCls +
+            " !mb-0 rounded-lg border-slate-200/90 bg-white shadow-[inset_0_1px_2px_rgba(15,23,42,0.04)] placeholder:text-slate-400"
+          }
+          placeholder="Search name or code..."
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
+        <div className="flex min-w-0 gap-2">
+          <div className="min-w-0 flex-1">
+            <FormSelect
+              value={filterDept}
+              onValueChange={setFilterDept}
+              options={salaryDeptFilterOpts}
+              placeholder="All Depts"
+              className="!h-9 !min-h-0 !rounded-lg !border-slate-200/90 !bg-white !py-0 text-xs"
+            />
+          </div>
+          <div className="min-w-0 flex-1">
+            <FormSelect
+              value={filterGrade}
+              onValueChange={setFilterGrade}
+              options={salaryGradeFilterOpts}
+              placeholder="All Grades"
+              className="!h-9 !min-h-0 !rounded-lg !border-slate-200/90 !bg-white !py-0 text-xs"
+            />
+          </div>
+          <div className="min-w-0 flex-1">
+            <FormSelect
+              value={filterLocation}
+              onValueChange={setFilterLocation}
+              options={salaryLocationFilterOpts}
+              placeholder="All Locations"
+              className="!h-9 !min-h-0 !rounded-lg !border-slate-200/90 !bg-white !py-0 text-xs"
+            />
+          </div>
+        </div>
+        <div className="text-xs font-medium text-slate-500">
+          {filtered.length} employee{filtered.length !== 1 ? "s" : ""}
+        </div>
+        <div className="max-h-[min(70vh,28rem)] overflow-y-auto rounded-xl border border-slate-200/80 bg-white shadow-inner">
+          {filtered.length === 0 ? (
+            <div className="px-4 py-10 text-center text-sm text-slate-400">No employees match filters</div>
+          ) : (
+            filtered.map((emp) => (
+              <button
+                key={emp.id}
+                type="button"
+                onClick={() => selectEmployee(emp)}
+                className={`flex w-full items-center gap-2 border-b border-slate-100 px-4 py-3 text-left text-sm transition-colors last:border-b-0 hover:bg-slate-50/90 ${
+                  selectedEmp?.id === emp.id
+                    ? "border-l-[3px] border-l-[#2E7BBF] bg-sky-50/90 pl-[13px]"
+                    : ""
+                }`}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="truncate font-semibold text-slate-900">
+                    {emp.firstName} {emp.lastName}
+                  </div>
+                  <div className="truncate text-xs text-slate-500">
+                    {emp.employeeCode} · {emp.department || "—"}
+                  </div>
+                </div>
+              </button>
+            ))
+          )}
+        </div>
+      </div>
+
+      {/* Compensation details */}
+      <div className="min-w-0 flex-1 space-y-5">
+        <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-0">
+          <div className="flex gap-10">
+            {(["Fixed", "Variable"] as const).map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() => setCompTab(t)}
+                className={`relative pb-3 text-sm font-semibold transition-colors ${
+                  compTab === t ? "text-[#2E7BBF]" : "text-slate-500 hover:text-slate-800"
+                }`}
+              >
+                {t}
+                {compTab === t ? (
+                  <span
+                    className="absolute bottom-0 left-0 right-0 h-[3px] rounded-t-full bg-[#2E7BBF]"
+                    aria-hidden
+                  />
+                ) : null}
+              </button>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-2 pb-3">
+            {compTab === "Variable" && (
+              <div className="w-auto min-w-[180px] max-w-[260px] shrink-0">
+                <FormSelect
+                  value={selectedBatchId}
+                  onValueChange={setSelectedBatchId}
+                  options={empSalaryBatchOpts}
+                  placeholder="Select Batch…"
+                  className="!h-10 !min-h-0 !rounded-lg !border-slate-200/90 !bg-white !py-0 text-xs"
+                />
+              </div>
+            )}
+            <Button
+              variant="secondary"
+              className="min-h-10 rounded-lg border-[#2E7BBF]/35 bg-white px-4 py-2 text-[#256aa3] hover:border-[#2E7BBF]/55 hover:bg-[#2E7BBF]/[0.06]"
+              onClick={() => setShowImport(true)}
+              disabled={compTab === "Variable" && !selectedBatchId}
+            >
+              Import
+            </Button>
+          </div>
+        </div>
+
+        {compTab === "Variable" && !selectedBatchId ? (
+          <div className="flex items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-slate-50/40 py-24 text-sm text-slate-500">
+            Select a payroll batch above to view variable components
+          </div>
+        ) : !selectedEmp ? (
+          <div className="flex items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-slate-50/40 py-24 text-sm text-slate-500">
+            Select an employee to view their compensation
+          </div>
+        ) : (
+          <SalaryComponentsEditor
+            employeeId={selectedEmp.id}
+            title={`${selectedEmp.firstName} ${selectedEmp.lastName} — ${selectedEmp.employeeCode}`}
+            mode={compTab}
+            batchId={compTab === "Variable" ? selectedBatchId : undefined}
+            componentsLibrary={components}
+            assignmentsAll={empComp}
+            loading={compLoading}
+            onReload={() => selectEmployee(selectedEmp)}
+          />
+        )}
+      </div>
+
+      {showImport && (
+        <ImportCompensationModal category={compTab}
+          batchId={compTab === "Variable" ? selectedBatchId : undefined}
+          onClose={() => setShowImport(false)}
+          onImported={() => { setShowImport(false); if (selectedEmp) selectEmployee(selectedEmp); }} />
+      )}
+    </div>
+  );
+}
+
+/** Lists every active payroll component for Fixed (incl. statutory & one-time) or Variable + batch; blur saves like the classic salary grid. */
+function SalaryComponentsEditor({
+  employeeId,
+  title,
+  mode,
+  batchId,
+  componentsLibrary,
+  assignmentsAll,
+  loading,
+  onReload,
+}: {
+  employeeId: string;
+  title: string;
+  mode: "Fixed" | "Variable";
+  batchId?: string;
+  componentsLibrary: Component[];
+  assignmentsAll: EmpComp[];
+  loading: boolean;
+  onReload: () => void;
+}) {
+  const definitions = useMemo(() => {
+    const list =
+      mode === "Fixed"
+        ? componentsLibrary.filter(
+            (c) =>
+              c.isActive &&
+              (c.category === "Fixed" || c.category === "Statutory" || c.category === "OneTime")
+          )
+        : componentsLibrary.filter((c) => c.isActive && c.category === "Variable");
+    return [...list].sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name));
+  }, [componentsLibrary, mode]);
+
+  const relevantLines = useMemo(() => {
+    return assignmentsAll.filter((a) => {
+      if (a.isActive === false) return false;
+      if (mode === "Fixed") {
+        return (
+          (a.componentCategory === "Fixed" ||
+            a.componentCategory === "Statutory" ||
+            a.componentCategory === "OneTime") &&
+          !a.batchId
+        );
+      }
+      return Boolean(batchId && a.componentCategory === "Variable" && a.batchId === batchId);
+    });
+  }, [assignmentsAll, mode, batchId]);
+
+  const [draftByComp, setDraftByComp] = useState<Record<string, string>>({});
+  const [savingCompId, setSavingCompId] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDraftByComp({});
+    setSaveError(null);
+  }, [employeeId, mode, batchId]);
+
+  function lineForComponent(componentId: string): EmpComp | undefined {
+    return relevantLines.find((a) => a.componentId === componentId);
+  }
+
+  function closeEnough(a: number, b: number) {
+    return Math.abs(a - b) < 0.005;
+  }
+
+  async function commitComponent(def: Component) {
+    const line = lineForComponent(def.id);
+    const draft = draftByComp[def.id];
+    if (draft === undefined) return;
+
+    const trimmed = draft.trim();
+    const parsed =
+      trimmed === "" || trimmed === "-" || trimmed === "\u2014"
+        ? null
+        : Number.parseFloat(trimmed.replace(/,/g, ""));
+    const isEmpty =
+      trimmed === "" || parsed === null || Number.isNaN(parsed) || parsed === 0;
+
+    if (!line && isEmpty) {
+      setDraftByComp((d) => {
+        const n = { ...d };
+        delete n[def.id];
+        return n;
+      });
+      return;
+    }
+
+    const target = isEmpty ? 0 : Math.round(parsed * 100) / 100;
+
+    if (line && !isEmpty && closeEnough(Number(line.amount), target)) {
+      setDraftByComp((d) => {
+        const n = { ...d };
+        delete n[def.id];
+        return n;
+      });
+      return;
+    }
+
+    setSaveError(null);
+    setSavingCompId(def.id);
+    try {
+      if (isEmpty && line) {
+        await apiFetch(`/api/payroll/compensation/line/${line.id}`, { method: "DELETE" });
+      } else if (!isEmpty && line) {
+        await apiFetch(`/api/payroll/compensation/line/${line.id}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            amount: target,
+            currency: line.currency || "LKR",
+            effectiveFrom: line.effectiveFrom,
+            effectiveTo: line.effectiveTo ?? null,
+            isActive: true,
+          }),
+        });
+      } else if (!isEmpty && !line) {
+        const payload: Record<string, unknown> = {
+          componentId: def.id,
+          amount: target,
+          currency: "LKR",
+          effectiveFrom: new Date().toISOString(),
+        };
+        if (mode === "Variable" && batchId) payload.batchId = batchId;
+        await apiFetch(`/api/payroll/compensation/${employeeId}`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+      }
+      setDraftByComp((d) => {
+        const n = { ...d };
+        delete n[def.id];
+        return n;
+      });
+      await onReload();
+    } catch (err: unknown) {
+      setSaveError(err instanceof Error ? err.message : "Could not save");
+    } finally {
+      setSavingCompId(null);
+    }
+  }
+
+  const earningsDefs = definitions.filter((d) => d.type === "Earning");
+  const deductionDefs = definitions.filter((d) => d.type !== "Earning");
+
+  function numericAmount(componentId: string): number {
+    const draft = draftByComp[componentId];
+    const line = lineForComponent(componentId);
+    if (draft !== undefined) {
+      const t = draft.trim();
+      if (t === "" || t === "—" || t === "-") return 0;
+      const n = Number.parseFloat(t.replace(/,/g, ""));
+      return Number.isNaN(n) ? 0 : n;
+    }
+    return line?.amount ?? 0;
+  }
+
+  const totalEarnings = earningsDefs.reduce((s, d) => s + numericAmount(d.id), 0);
+  const totalDeductions = deductionDefs.reduce((s, d) => s + numericAmount(d.id), 0);
+
+  function inputDisplay(defId: string): string {
+    if (draftByComp[defId] !== undefined) return draftByComp[defId];
+    const line = lineForComponent(defId);
+    if (!line || Number(line.amount) === 0) return "";
+    return String(line.amount);
+  }
+
+  const salaryAmtInputCls =
+    "h-10 w-full min-w-[7rem] rounded-lg border border-slate-200/90 bg-white px-3 text-right font-mono text-sm tabular-nums text-slate-800 shadow-[inset_0_1px_2px_rgba(15,23,42,0.04)] outline-none transition placeholder:text-slate-400 focus:border-[#2E7BBF] focus:ring-2 focus:ring-[#2E7BBF]/18 disabled:opacity-60 md:min-w-[8.75rem]";
+
+  function renderSalaryColumnTable(defs: Component[], variant: "earning" | "deduction") {
+    if (defs.length === 0) {
+      return (
+        <div className="py-14 text-center text-sm text-slate-400">No active components in this group.</div>
+      );
+    }
+    return (
+      <table className="w-full border-collapse text-left text-sm">
+        <thead>
+          <tr className="border-b border-slate-200/90 bg-slate-50/90 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+            <th className="py-2.5 pl-4 pr-2 font-medium">Component</th>
+            <th className="w-[140px] shrink-0 py-2.5 pl-2 pr-4 text-right font-medium md:w-[172px]">Amount (LKR)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {defs.map((def) => (
+            <tr
+              key={def.id}
+              className="border-b border-slate-100 transition-colors last:border-b-0 hover:bg-slate-50/60"
+            >
+              <td className="py-3 pl-4 pr-2 align-top">
+                <div className="font-medium leading-snug text-slate-900">
+                  {def.name}{" "}
+                  <span className="font-normal text-slate-400">({def.code})</span>
+                </div>
+                {variant === "deduction" ? (
+                  <span className="mt-1.5 inline-block text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                    {def.type.toUpperCase()}
+                  </span>
+                ) : null}
+              </td>
+              <td className="py-3 pl-2 pr-4 align-top">
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  disabled={loading || savingCompId === def.id}
+                  className={salaryAmtInputCls}
+                  value={inputDisplay(def.id)}
+                  onChange={(e) =>
+                    setDraftByComp((prev) => ({ ...prev, [def.id]: e.target.value }))
+                  }
+                  onBlur={() => void commitComponent(def)}
+                  placeholder="—"
+                  aria-label={`${def.name} amount`}
+                />
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    );
+  }
+
+  return (
+    <div className="overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-[0_8px_30px_-12px_rgba(15,23,42,0.12)]">
+      <div className="border-b border-slate-100 bg-white px-6 pb-5 pt-6">
+        <h2 className="text-xl font-semibold tracking-tight text-slate-900">{title}</h2>
+        <p className="mt-2 max-w-3xl text-sm leading-relaxed text-slate-500">
+          Enter amounts in LKR and leave the field to save. Clear the amount and leave the field to remove an assignment.
+        </p>
+        <div className="mt-5 flex flex-wrap gap-x-10 gap-y-2 border-t border-slate-100 pt-5 text-sm">
+          <span className="font-medium text-emerald-700">Earnings: LKR {fmt(totalEarnings)}</span>
+          <span className="font-medium text-red-600">Deductions: LKR {fmt(totalDeductions)}</span>
+          <span className="font-semibold text-slate-900">Net: LKR {fmt(totalEarnings - totalDeductions)}</span>
+        </div>
+        {saveError ? (
+          <div className="mt-3 rounded-lg border border-red-100 bg-red-50 px-3 py-2 text-xs text-red-700">{saveError}</div>
+        ) : null}
+      </div>
+
+      {loading ? (
+        <div className="py-16">
+          <Loading />
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 divide-y divide-slate-200/90 md:grid-cols-2 md:divide-x md:divide-y-0">
+          <section className="flex min-h-0 min-w-0 flex-col bg-white">
+            <div className="border-b border-emerald-200/50 bg-emerald-50 px-4 py-3">
+              <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+                <span className="text-sm font-semibold text-emerald-950">Earnings (income)</span>
+                <span className="text-xs font-medium text-emerald-900/85">
+                  {earningsDefs.length} component{earningsDefs.length !== 1 ? "s" : ""} • Subtotal LKR{" "}
+                  {fmt(totalEarnings)}
+                </span>
+              </div>
+            </div>
+            <div className="max-h-[min(62vh,26rem)] min-h-[14rem] overflow-y-auto overscroll-contain">
+              {renderSalaryColumnTable(earningsDefs, "earning")}
+            </div>
+          </section>
+
+          <section className="flex min-h-0 min-w-0 flex-col bg-white">
+            <div className="border-b border-rose-200/55 bg-rose-50 px-4 py-3">
+              <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+                <span className="text-sm font-semibold text-rose-950">Deductions</span>
+                <span className="text-xs font-medium text-rose-900/85">
+                  {deductionDefs.length} component{deductionDefs.length !== 1 ? "s" : ""} • Subtotal LKR{" "}
+                  {fmt(totalDeductions)}
+                </span>
+              </div>
+            </div>
+            <div className="max-h-[min(62vh,26rem)] min-h-[14rem] overflow-y-auto overscroll-contain">
+              {renderSalaryColumnTable(deductionDefs, "deduction")}
+            </div>
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ImportCompensationModal({ category, batchId, onClose, onImported }: { category: string; batchId?: string; onClose: () => void; onImported: () => void }) {
+  const [file, setFile] = useState<File | null>(null);
+  const [effectiveFrom, setEffectiveFrom] = useState(new Date().toISOString().split("T")[0]);
+  const [uploading, setUploading] = useState(false);
+  const [result, setResult] = useState<{ created: number; updated: number; skipped: number; errors: string[] } | null>(null);
+  const [error, setError] = useState("");
+
+  async function downloadTemplate() {
+    const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
+    const res = await fetch(`${API_BASE_URL}/api/payroll/compensation/import-template?category=${category}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) { setError("Failed to download template"); return; }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `compensation_${category.toLowerCase()}_template.xlsx`; a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function handleUpload() {
+    if (!file) return;
+    setUploading(true); setError(""); setResult(null);
+    const fd = new FormData();
+    fd.append("file", file);
+    try {
+      const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
+      const batchParam = batchId ? `&batchId=${batchId}` : "";
+      const res = await fetch(
+        `${API_BASE_URL}/api/payroll/compensation/import?effectiveFrom=${effectiveFrom}${batchParam}`,
+        { method: "POST", body: fd, headers: token ? { Authorization: `Bearer ${token}` } : {} }
+      );
+      if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.message || "Import failed"); }
+      const data = await res.json();
+      setResult(data);
+    } catch (err: unknown) { setError(err instanceof Error ? err.message : "Import failed"); }
+    finally { setUploading(false); }
+  }
+
+  return (
+    <Modal open onClose={onClose} title={`Import ${category} Components`}>
+      <div className="space-y-4">
+        {error && <div className="rounded-lg bg-red-50 px-4 py-2 text-sm text-red-600">{error}</div>}
+
+        <div className="rounded-lg bg-slate-50 p-4 text-sm text-slate-600">
+          <p className="mb-2 font-medium text-slate-700">How to import:</p>
+          <ol className="ml-4 list-decimal space-y-1">
+            <li>Download the template with component codes as column headers</li>
+            <li>Fill in employee codes in the first column and amounts under each component</li>
+            <li>Upload the completed file. Existing assignments will be updated, new ones created.</li>
+          </ol>
+        </div>
+
+        <button onClick={downloadTemplate} className="text-sm font-medium text-blue-600 hover:underline">
+          Download {category} Template (.xlsx)
+        </button>
+
+        <div><label className={labelCls}>Effective From *</label>
+          <DatePickerField className={inputCls} value={effectiveFrom} onChange={setEffectiveFrom} />
+        </div>
+
+        <div><label className={labelCls}>Upload File (.xlsx)</label>
+          <input type="file" accept=".xlsx,.xls" className={inputCls} onChange={e => setFile(e.target.files?.[0] || null)} />
+        </div>
+
+        {result && (
+          <div className="rounded-lg border border-green-200 bg-green-50 p-4 text-sm">
+            <p className="font-medium text-green-800">Import Complete</p>
+            <p className="text-green-700">{result.created} created, {result.updated} updated, {result.skipped} skipped</p>
+            {result.errors.length > 0 && (
+              <div className="mt-2 max-h-24 overflow-y-auto text-xs text-red-600">
+                {result.errors.map((e, i) => <div key={i}>{e}</div>)}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="flex justify-end gap-3 pt-2">
+          {result ? (
+            <Button onClick={onImported}>Done</Button>
+          ) : (
+            <>
+              <Button variant="secondary" onClick={onClose}>Cancel</Button>
+              <Button onClick={handleUpload} disabled={!file || uploading}>
+                {uploading ? "Importing..." : "Upload & Import"}
+              </Button>
+            </>
+          )}
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+/* ═══════════════════════ VARIABLE ENTRY ═══════════════════════ */
+
+interface VarEntry {
+  id: string; employeeId: string; componentId: string; amount: number; currency: string;
+  employeeName: string; employeeCode: string; department: string;
+  componentName: string; componentCode: string;
+}
+
+function VariableEntryTab() {
+  const [batches, setBatches] = useState<Batch[]>([]);
+  const [components, setComponents] = useState<Component[]>([]);
+  const [selectedBatchId, setSelectedBatchId] = useState("");
+  const [selectedCompId, setSelectedCompId] = useState("");
+  const [entries, setEntries] = useState<VarEntry[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [editedAmounts, setEditedAmounts] = useState<Record<string, string>>({});
+  const [search, setSearch] = useState("");
+  const [msg, setMsg] = useState<{ text: string; ok: boolean } | null>(null);
+
+  useEffect(() => {
+    apiFetch<PagedResult<Batch>>("/api/payroll/batches?pageSize=200").then(d => {
+      const list = d.items ?? [];
+      setBatches(list);
+      if (list.length > 0) setSelectedBatchId(list[0].id);
+    }).catch(() => {});
+    apiFetch<Component[]>("/api/payroll/components").then(c => {
+      const varComps = c.filter(x => x.category === "Variable" && x.isActive);
+      setComponents(varComps);
+    }).catch(() => {});
+  }, []);
+
+  const loadEntries = useCallback(async () => {
+    if (!selectedBatchId) return;
+    setLoading(true);
+    try {
+      const url = selectedCompId
+        ? `/api/payroll/compensation/variable?batchId=${selectedBatchId}&componentId=${selectedCompId}`
+        : `/api/payroll/compensation/variable?batchId=${selectedBatchId}`;
+      const data = await apiFetch<VarEntry[]>(url);
+      setEntries(data);
+      setEditedAmounts({});
+    } catch { setEntries([]); }
+    finally { setLoading(false); }
+  }, [selectedBatchId, selectedCompId]);
+
+  useEffect(() => { loadEntries(); }, [loadEntries]);
+
+  const variableBatchOpts = useMemo<FormSelectOption[]>(
+    () => [
+      { value: "", label: "-- Select Batch --" },
+      ...batches.map((b) => ({ value: b.id, label: `${b.batchCode} — ${MONTHS[b.month - 1]} ${b.year}` })),
+    ],
+    [batches]
+  );
+  const variableCompOpts = useMemo<FormSelectOption[]>(
+    () => [
+      { value: "", label: "All Variable Components" },
+      ...components.map((c) => ({ value: c.id, label: `${c.name} (${c.code})` })),
+    ],
+    [components]
+  );
+
+  function handleAmountChange(id: string, value: string) {
+    setEditedAmounts(prev => ({ ...prev, [id]: value }));
+  }
+
+  const dirtyCount = Object.keys(editedAmounts).length;
+
+  async function handleSave() {
+    if (dirtyCount === 0) return;
+    setSaving(true); setMsg(null);
+    try {
+      const updates = Object.entries(editedAmounts).map(([id, val]) => ({
+        id, amount: parseFloat(val) || 0,
+      }));
+      await apiFetch("/api/payroll/compensation/variable/bulk", {
+        method: "PUT",
+        body: JSON.stringify({ updates }),
+      });
+      setMsg({ text: `${updates.length} record(s) updated successfully.`, ok: true });
+      await loadEntries();
+    } catch { setMsg({ text: "Failed to save changes.", ok: false }); }
+    finally { setSaving(false); }
+  }
+
+  const filtered = entries.filter(e => {
+    if (!search) return true;
+    const s = search.toLowerCase();
+    return e.employeeName.toLowerCase().includes(s) || e.employeeCode.toLowerCase().includes(s)
+      || e.componentName.toLowerCase().includes(s) || e.department.toLowerCase().includes(s);
+  });
+
+  const total = filtered.reduce((s, e) => s + (editedAmounts[e.id] !== undefined ? (parseFloat(editedAmounts[e.id]) || 0) : e.amount), 0);
+
+  const selectedBatch = batches.find(b => b.id === selectedBatchId);
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-end gap-3">
+        <div className="min-w-[220px]">
+          <label className={labelCls}>Payroll Batch</label>
+          <FormSelect
+            value={selectedBatchId}
+            onValueChange={setSelectedBatchId}
+            options={variableBatchOpts}
+            placeholder="-- Select Batch --"
+          />
+        </div>
+        <div className="min-w-[220px]">
+          <label className={labelCls}>Component</label>
+          <FormSelect
+            value={selectedCompId}
+            onValueChange={setSelectedCompId}
+            options={variableCompOpts}
+            placeholder="All Variable Components"
+          />
+        </div>
+        <div className="min-w-[200px]">
+          <label className={labelCls}>Search</label>
+          <input className={inputCls} placeholder="Name, code, department..." value={search} onChange={e => setSearch(e.target.value)} />
+        </div>
+        <div className="ml-auto flex items-center gap-2">
+          {dirtyCount > 0 && (
+            <span className="text-xs text-amber-600 font-medium">{dirtyCount} unsaved change{dirtyCount !== 1 ? "s" : ""}</span>
+          )}
+          <Button onClick={handleSave} disabled={saving || dirtyCount === 0}>
+            {saving ? "Saving..." : "Save Changes"}
+          </Button>
+        </div>
+      </div>
+
+      {selectedBatch && (
+        <div className="flex items-center gap-4 text-xs text-slate-500">
+          <span>Batch: <strong className="text-slate-700">{selectedBatch.batchCode}</strong></span>
+          <span>Status: <Badge status={selectedBatch.status} /></span>
+          <span>Period: <strong className="text-slate-700">{MONTHS[selectedBatch.month - 1]} {selectedBatch.year}</strong></span>
+        </div>
+      )}
+
+      {msg && (
+        <div className={`rounded-lg px-4 py-2 text-sm ${msg.ok ? "bg-green-50 text-green-700" : "bg-red-50 text-red-600"}`}>{msg.text}</div>
+      )}
+
+      {!selectedBatchId ? (
+        <EmptyState text="Select a payroll batch to view variable components" />
+      ) : loading ? (
+        <Loading />
+      ) : filtered.length === 0 ? (
+        <EmptyState text={entries.length === 0 ? "No variable components assigned for this batch" : "No matching records found"} />
+      ) : (
+        <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-slate-100 bg-slate-50">
+                  <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">#</th>
+                  <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">Employee Code</th>
+                  <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">Employee Name</th>
+                  <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">Department</th>
+                  {!selectedCompId && <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">Component</th>}
+                  <th className="px-4 py-2.5 text-right text-xs font-medium text-slate-500">Amount</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filtered.map((e, i) => {
+                  const edited = editedAmounts[e.id];
+                  const isDirty = edited !== undefined;
+                  return (
+                    <tr key={e.id} className={`border-b border-slate-50 ${isDirty ? "bg-amber-50/40" : "hover:bg-slate-50/50"}`}>
+                      <td className="px-4 py-2 text-slate-400">{i + 1}</td>
+                      <td className="px-4 py-2 font-mono text-xs">{e.employeeCode}</td>
+                      <td className="px-4 py-2 font-medium text-slate-700">{e.employeeName}</td>
+                      <td className="px-4 py-2 text-slate-500">{e.department}</td>
+                      {!selectedCompId && <td className="px-4 py-2 text-slate-500">{e.componentName} <span className="text-slate-400">({e.componentCode})</span></td>}
+                      <td className="px-4 py-2 text-right">
+                        <input type="number" step="0.01" className="w-32 rounded border border-slate-200 px-2 py-1 text-right text-sm outline-none focus:border-blue-400 focus:ring-1 focus:ring-blue-100"
+                          value={isDirty ? edited : e.amount}
+                          onChange={ev => handleAmountChange(e.id, ev.target.value)}
+                        />
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+              <tfoot>
+                <tr className="border-t border-slate-200 bg-slate-50 font-semibold">
+                  <td colSpan={selectedCompId ? 4 : 5} className="px-4 py-2.5 text-right text-xs text-slate-600">
+                    Total ({filtered.length} record{filtered.length !== 1 ? "s" : ""})
+                  </td>
+                  <td className="px-4 py-2.5 text-right text-sm text-slate-800">{fmt(total)}</td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ═══════════════════════════ PAYROLL RUN ═══════════════════════════ */
+
+function PayrollRunTab() {
+  const [batches, setBatches] = useState<Batch[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [showCreate, setShowCreate] = useState(false);
+  const [actionLoading, setActionLoading] = useState<string | null>(null);
+  const [selectedBatch, setSelectedBatch] = useState<Batch | null>(null);
+  const [batchStatements, setBatchStatements] = useState<Statement[]>([]);
+
+  const load = useCallback(() => {
+    setLoading(true);
+    apiFetch<PagedResult<Batch>>("/api/payroll/batches?pageSize=50").then(d => setBatches(d.items)).catch(() => {}).finally(() => setLoading(false));
+  }, []);
+
+  useEffect(() => { load(); }, [load]);
+
+  async function handleAction(batchId: string, action: string) {
+    setActionLoading(batchId);
+    try {
+      if (action === "calculate") {
+        if (!confirm("Run payroll calculation for this batch? Totals will be computed (or refreshed) from current compensation data.")) {
+          setActionLoading(null);
+          return;
+        }
+        await apiFetch(`/api/payroll/batches/${batchId}/calculate`, { method: "POST" });
+      } else if (action === "approve") {
+        if (!confirm("Approve this payroll batch? Confirm you have reviewed gross, deductions, and net pay before approving.")) {
+          setActionLoading(null);
+          return;
+        }
+        await apiFetch(`/api/payroll/batches/${batchId}/approve`, { method: "PUT" });
+      } else if (action === "finalize") {
+        if (!confirm("Finalize this payroll batch? Payslips will be locked for this period. Only continue if payroll is ready for release.")) {
+          setActionLoading(null);
+          return;
+        }
+        await apiFetch(`/api/payroll/batches/${batchId}/finalize`, { method: "PUT" });
+      } else if (action === "delete") {
+        if (!confirm("Delete this batch?")) { setActionLoading(null); return; }
+        await apiFetch(`/api/payroll/batches/${batchId}`, { method: "DELETE" });
+      }
+      load();
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : "Action failed");
+    } finally { setActionLoading(null); }
+  }
+
+  async function viewBatchDetails(batch: Batch) {
+    setSelectedBatch(batch);
+    const data = await apiFetch<PagedResult<Statement>>(`/api/payroll/statements?pageSize=200`);
+    setBatchStatements(data.items.filter(s => s.batchId === batch.id));
+  }
+
+  if (loading) return <Loading />;
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between">
+        <h2 className="text-lg font-semibold text-slate-800">Payroll Batches</h2>
+        <Button onClick={() => setShowCreate(true)}>+ New Batch</Button>
+      </div>
+
+      {batches.length === 0 ? <EmptyState text="No payroll batches yet. Create one to start." /> : (
+        <div className="overflow-x-auto rounded-xl border border-slate-200">
+          <table className="w-full text-left text-sm">
+            <thead><tr className="border-b bg-slate-50 text-xs text-slate-500">
+              <th className="px-4 py-3 font-medium">Batch</th><th className="px-4 py-3 font-medium">Period</th>
+              <th className="px-4 py-3 font-medium">Employees</th><th className="px-4 py-3 font-medium text-right">Gross</th>
+              <th className="px-4 py-3 font-medium text-right">Net</th><th className="px-4 py-3 font-medium">Status</th>
+              <th className="px-4 py-3 font-medium">Actions</th>
+            </tr></thead>
+            <tbody>
+              {batches.map(b => (
+                <tr key={b.id} className="border-b border-slate-50 hover:bg-slate-50/50">
+                  <td className="px-4 py-3">
+                    <button onClick={() => viewBatchDetails(b)} className="font-medium text-blue-600 hover:underline">{b.batchCode}</button>
+                  </td>
+                  <td className="px-4 py-3 text-slate-600">{MONTHS[b.month - 1]} {b.year}</td>
+                  <td className="px-4 py-3 text-slate-600">{b.status === "Draft" ? `${b.selectedCount} selected` : b.employeeCount}</td>
+                  <td className="px-4 py-3 text-right font-mono text-slate-700">{b.totalGross ? `LKR ${fmt(b.totalGross)}` : "—"}</td>
+                  <td className="px-4 py-3 text-right font-mono text-slate-700">{b.totalNet ? `LKR ${fmt(b.totalNet)}` : "—"}</td>
+                  <td className="px-4 py-3"><Badge status={b.status} /></td>
+                  <td className="px-4 py-3">
+                    <div className="flex gap-1">
+                      {b.status === "Draft" && <ActionBtn label="Calculate" onClick={() => handleAction(b.id, "calculate")} loading={actionLoading === b.id} />}
+                      {b.status === "Calculated" && <ActionBtn label="Recalculate" onClick={() => handleAction(b.id, "calculate")} loading={actionLoading === b.id} />}
+                      {b.status === "Calculated" && <ActionBtn label="Approve" onClick={() => handleAction(b.id, "approve")} loading={actionLoading === b.id} />}
+                      {b.status === "Approved" && <ActionBtn label="Finalize" onClick={() => handleAction(b.id, "finalize")} loading={actionLoading === b.id} />}
+                      {(b.status === "Draft" || b.status === "Calculated") && <button onClick={() => handleAction(b.id, "delete")} className="rounded px-2 py-1 text-xs text-red-500 hover:bg-red-50">Delete</button>}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {showCreate && <CreateBatchModal onClose={() => setShowCreate(false)} onCreated={load} />}
+
+      {selectedBatch && (
+        <BatchDetailModal batch={selectedBatch} statements={batchStatements} onClose={() => setSelectedBatch(null)} />
+      )}
+    </div>
+  );
+}
+
+function CreateBatchModal({ onClose, onCreated }: { onClose: () => void; onCreated: () => void }) {
+  const [step, setStep] = useState<1 | 2>(1);
+  const [month, setMonth] = useState(new Date().getMonth() + 1);
+  const [year, setYear] = useState(new Date().getFullYear());
+  const [notes, setNotes] = useState("");
+
+  const [employees, setEmployees] = useState<EligibleEmployee[]>([]);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [search, setSearch] = useState("");
+  const [filterDept, setFilterDept] = useState("");
+  const [filterGrade, setFilterGrade] = useState("");
+  const [filterLocation, setFilterLocation] = useState("");
+  const [empLoading, setEmpLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (step !== 2) return;
+    setEmpLoading(true);
+    apiFetch<EligibleEmployee[]>("/api/payroll/eligible-employees")
+      .then(emps => { setEmployees(emps); setSelected(new Set(emps.map(e => e.id))); })
+      .catch(() => setError("Failed to load employees"))
+      .finally(() => setEmpLoading(false));
+  }, [step]);
+
+  const { departments, grades, locations } = useMemo(
+    () => ({
+      departments: Array.from(new Set(employees.map((e) => e.department).filter(Boolean))).sort(),
+      grades: Array.from(new Set(employees.map((e) => e.grade).filter(Boolean))).sort(),
+      locations: Array.from(new Set(employees.map((e) => e.location).filter(Boolean))).sort(),
+    }),
+    [employees]
+  );
+
+  const createBatchDeptOpts = useMemo<FormSelectOption[]>(
+    () => [{ value: "", label: "All Departments" }, ...departments.map((d) => ({ value: d, label: d }))],
+    [departments]
+  );
+  const createBatchGradeOpts = useMemo<FormSelectOption[]>(
+    () => [{ value: "", label: "All Grades" }, ...grades.map((g) => ({ value: g, label: g }))],
+    [grades]
+  );
+  const createBatchLocationOpts = useMemo<FormSelectOption[]>(
+    () => [{ value: "", label: "All Locations" }, ...locations.map((l) => ({ value: l, label: l }))],
+    [locations]
+  );
+
+  const filtered = employees.filter(e => {
+    if (filterDept && e.department !== filterDept) return false;
+    if (filterGrade && e.grade !== filterGrade) return false;
+    if (filterLocation && e.location !== filterLocation) return false;
+    if (!search) return true;
+    const q = search.toLowerCase();
+    return e.firstName.toLowerCase().includes(q) || e.lastName.toLowerCase().includes(q)
+      || e.employeeCode.toLowerCase().includes(q) || e.department.toLowerCase().includes(q);
+  });
+
+  const allFilteredSelected = filtered.length > 0 && filtered.every(e => selected.has(e.id));
+
+  function toggleAll() {
+    const next = new Set(selected);
+    if (allFilteredSelected) { filtered.forEach(e => next.delete(e.id)); } else { filtered.forEach(e => next.add(e.id)); }
+    setSelected(next);
+  }
+
+  function toggle(id: string) {
+    const next = new Set(selected);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    setSelected(next);
+  }
+
+  async function handleCreate() {
+    if (selected.size === 0) { setError("Select at least one employee"); return; }
+    setSubmitting(true); setError("");
+    try {
+      await apiFetch("/api/payroll/batches", {
+        method: "POST",
+        body: JSON.stringify({ month, year, notes: notes || null, employeeIds: Array.from(selected) }),
+      });
+      onCreated(); onClose();
+    } catch (err: unknown) { setError(err instanceof Error ? err.message : "Failed"); }
+    finally { setSubmitting(false); }
+  }
+
+  return (
+    <Modal open onClose={onClose} title={step === 1 ? "New Payroll Batch" : `Select Employees — ${MONTHS[month - 1]} ${year}`} wide={step === 2}>
+      {error && <div className="mb-3 rounded-lg bg-red-50 px-4 py-2 text-sm text-red-600">{error}</div>}
+
+      {step === 1 && (
+        <div className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div><label className={labelCls}>Month *</label>
+              <FormSelect
+                value={String(month)}
+                onValueChange={(v) => setMonth(Number(v))}
+                options={MONTH_NUMBER_OPTS}
+                placeholder="Month"
+              />
+            </div>
+            <div><label className={labelCls}>Year *</label><input type="number" className={inputCls} value={year} onChange={e => setYear(Number(e.target.value))} /></div>
+          </div>
+          <div><label className={labelCls}>Notes</label><textarea className={inputCls} rows={2} value={notes} onChange={e => setNotes(e.target.value)} /></div>
+          <div className="flex justify-end gap-3 pt-2">
+            <Button variant="secondary" onClick={onClose}>Cancel</Button>
+            <Button onClick={() => setStep(2)}>Next — Select Employees</Button>
+          </div>
+        </div>
+      )}
+
+      {step === 2 && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <input className={inputCls + " !mb-0 min-w-[180px] flex-1"} placeholder="Search name or code..."
+              value={search} onChange={e => setSearch(e.target.value)} />
+            <div className="w-auto min-w-[140px] shrink-0">
+              <FormSelect
+                value={filterDept}
+                onValueChange={setFilterDept}
+                options={createBatchDeptOpts}
+                placeholder="All Departments"
+                className="!mb-0"
+              />
+            </div>
+            <div className="w-auto min-w-[120px] shrink-0">
+              <FormSelect
+                value={filterGrade}
+                onValueChange={setFilterGrade}
+                options={createBatchGradeOpts}
+                placeholder="All Grades"
+                className="!mb-0"
+              />
+            </div>
+            <div className="w-auto min-w-[130px] shrink-0">
+              <FormSelect
+                value={filterLocation}
+                onValueChange={setFilterLocation}
+                options={createBatchLocationOpts}
+                placeholder="All Locations"
+                className="!mb-0"
+              />
+            </div>
+            <span className="whitespace-nowrap text-sm text-slate-500">{selected.size}/{employees.length} selected</span>
+          </div>
+
+          {empLoading ? <Loading /> : (
+            <div className="max-h-[400px] overflow-y-auto rounded-lg border border-slate-200">
+              <table className="w-full text-left text-sm">
+                <thead className="sticky top-0 bg-slate-50">
+                  <tr className="border-b text-xs text-slate-500">
+                    <th className="px-3 py-2.5"><input type="checkbox" checked={allFilteredSelected} onChange={toggleAll} className="rounded" /></th>
+                    <th className="px-3 py-2.5 font-medium">Employee</th>
+                    <th className="px-3 py-2.5 font-medium">Code</th>
+                    <th className="px-3 py-2.5 font-medium">Department</th>
+                    <th className="px-3 py-2.5 font-medium">Grade</th>
+                    <th className="px-3 py-2.5 font-medium">Location</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filtered.length === 0 ? (
+                    <tr><td colSpan={6} className="px-3 py-6 text-center text-slate-400">No employees match the current filters</td></tr>
+                  ) : filtered.map(e => (
+                    <tr key={e.id} className="border-b border-slate-50 hover:bg-slate-50/50 cursor-pointer" onClick={() => toggle(e.id)}>
+                      <td className="px-3 py-2"><input type="checkbox" checked={selected.has(e.id)} onChange={() => toggle(e.id)} className="rounded" /></td>
+                      <td className="px-3 py-2 font-medium text-slate-700">{e.firstName} {e.lastName}</td>
+                      <td className="px-3 py-2 text-slate-500">{e.employeeCode}</td>
+                      <td className="px-3 py-2 text-slate-500">{e.department}</td>
+                      <td className="px-3 py-2 text-slate-500">{e.grade}</td>
+                      <td className="px-3 py-2 text-slate-500">{e.location}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <div className="flex justify-end gap-3 pt-2">
+            <Button variant="secondary" onClick={() => setStep(1)}>Back</Button>
+            <Button onClick={handleCreate} disabled={submitting || selected.size === 0}>
+              {submitting ? "Creating..." : `Create Batch (${selected.size} employees)`}
+            </Button>
+          </div>
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+function BatchDetailModal({ batch, statements, onClose }: { batch: Batch; statements: Statement[]; onClose: () => void }) {
+  const [selectedStmt, setSelectedStmt] = useState<Statement | null>(null);
+  const [stmtDetail, setStmtDetail] = useState<Statement | null>(null);
+
+  async function viewPayslip(stmt: Statement) {
+    setSelectedStmt(stmt);
+    const detail = await apiFetch<Statement>(`/api/payroll/statements/${stmt.id}`);
+    setStmtDetail(detail);
+  }
+
+  return (
+    <Modal open onClose={onClose} title={`Batch: ${batch.batchCode}`} wide>
+      <div className="mb-4 grid gap-3 sm:grid-cols-4 text-sm">
+        <div className="rounded-lg bg-slate-50 p-3"><div className="text-xs text-slate-400">Gross</div><div className="font-semibold">LKR {fmt(batch.totalGross)}</div></div>
+        <div className="rounded-lg bg-slate-50 p-3"><div className="text-xs text-slate-400">Deductions</div><div className="font-semibold">LKR {fmt(batch.totalDeductions)}</div></div>
+        <div className="rounded-lg bg-slate-50 p-3"><div className="text-xs text-slate-400">Net</div><div className="font-semibold">LKR {fmt(batch.totalNet)}</div></div>
+        <div className="rounded-lg bg-slate-50 p-3"><div className="text-xs text-slate-400">Employer Cost</div><div className="font-semibold">LKR {fmt(batch.totalEmployerCost)}</div></div>
+      </div>
+
+      {statements.length === 0 ? <EmptyState text="No pay slips in this batch." /> : (
+        <div className="max-h-[400px] overflow-y-auto">
+          <table className="w-full text-left text-sm">
+            <thead><tr className="border-b text-xs text-slate-400">
+              <th className="pb-2 font-medium">Employee</th><th className="pb-2 font-medium text-right">Gross</th>
+              <th className="pb-2 font-medium text-right">Deductions</th><th className="pb-2 font-medium text-right">Net</th>
+              <th className="pb-2 font-medium">View</th>
+            </tr></thead>
+            <tbody>
+              {statements.map(s => (
+                <tr key={s.id} className="border-b border-slate-50">
+                  <td className="py-2.5"><span className="font-medium text-slate-700">{s.employeeName}</span> <span className="text-xs text-slate-400">{s.employeeCode}</span></td>
+                  <td className="py-2.5 text-right font-mono">LKR {fmt(s.grossPay)}</td>
+                  <td className="py-2.5 text-right font-mono text-red-600">LKR {fmt(s.totalDeductions)}</td>
+                  <td className="py-2.5 text-right font-mono font-semibold">LKR {fmt(s.netPay)}</td>
+                  <td className="py-2.5"><button onClick={() => viewPayslip(s)} className="text-xs text-blue-600 hover:underline">Payslip</button></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {stmtDetail && stmtDetail.lines && (
+        <PayslipModal statement={stmtDetail} onClose={() => { setStmtDetail(null); setSelectedStmt(null); }} />
+      )}
+    </Modal>
+  );
+}
+
+function PayslipModal({ statement, onClose }: { statement: Statement; onClose: () => void }) {
+  const earnings = statement.lines?.filter(l => l.type === "Earning" && !l.isEmployerContribution) || [];
+  const deductions = statement.lines?.filter(l => (l.type === "Deduction" || l.type === "StatutoryDeduction") && !l.isEmployerContribution) || [];
+  const employerItems = statement.lines?.filter(l => l.isEmployerContribution) || [];
+
+  return (
+    <Modal open onClose={onClose} title={`Payslip — ${statement.employeeName}`} wide>
+      <div className="mb-4 text-sm text-slate-500">
+        {MONTHS[statement.month - 1]} {statement.year} &middot; {statement.employeeCode} &middot; {statement.department || ""}
+      </div>
+      <div className="grid gap-6 sm:grid-cols-2">
+        <div>
+          <h4 className="mb-2 text-xs font-semibold uppercase tracking-wider text-green-700">Earnings</h4>
+          <table className="w-full text-sm">
+            <tbody>
+              {earnings.map(l => (
+                <tr key={l.id} className="border-b border-slate-50">
+                  <td className="py-1.5 text-slate-700">{l.componentName}</td>
+                  <td className="py-1.5 text-right font-mono">LKR {fmt(l.amount)}</td>
+                </tr>
+              ))}
+              <tr className="font-semibold"><td className="py-1.5">Total Earnings</td><td className="py-1.5 text-right font-mono">LKR {fmt(statement.totalEarnings)}</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div>
+          <h4 className="mb-2 text-xs font-semibold uppercase tracking-wider text-red-600">Deductions</h4>
+          <table className="w-full text-sm">
+            <tbody>
+              {deductions.map(l => (
+                <tr key={l.id} className="border-b border-slate-50">
+                  <td className="py-1.5 text-slate-700">{l.componentName}</td>
+                  <td className="py-1.5 text-right font-mono">LKR {fmt(l.amount)}</td>
+                </tr>
+              ))}
+              <tr className="font-semibold"><td className="py-1.5">Total Deductions</td><td className="py-1.5 text-right font-mono">LKR {fmt(statement.totalDeductions)}</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div className="mt-4 flex items-center justify-between rounded-xl bg-slate-50 p-4">
+        <span className="text-lg font-bold text-slate-800">Net Pay</span>
+        <span className="text-2xl font-bold text-green-700">LKR {fmt(statement.netPay)}</span>
+      </div>
+      {employerItems.length > 0 && (
+        <div className="mt-4">
+          <h4 className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-500">Employer Contributions</h4>
+          <table className="w-full text-sm">
+            <tbody>
+              {employerItems.map(l => (
+                <tr key={l.id} className="border-b border-slate-50">
+                  <td className="py-1.5 text-slate-600">{l.componentName}</td>
+                  <td className="py-1.5 text-right font-mono text-slate-600">LKR {fmt(l.amount)}</td>
+                </tr>
+              ))}
+              <tr className="font-semibold"><td className="py-1.5">Total Employer Cost</td><td className="py-1.5 text-right font-mono">LKR {fmt(statement.employerCost)}</td></tr>
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+/* ═══════════════════════ PAY STATEMENTS ═══════════════════════ */
+
+function PayStatementsTab() {
+  const [statements, setStatements] = useState<Statement[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [page, setPage] = useState(1);
+  const [totalCount, setTotalCount] = useState(0);
+  const [viewStmt, setViewStmt] = useState<Statement | null>(null);
+  const pageSize = 20;
+
+  const load = useCallback(() => {
+    setLoading(true);
+    apiFetch<PagedResult<Statement>>(`/api/payroll/statements?page=${page}&pageSize=${pageSize}`)
+      .then(d => { setStatements(d.items); setTotalCount(d.totalCount); })
+      .catch(() => {}).finally(() => setLoading(false));
+  }, [page]);
+
+  useEffect(() => { load(); }, [load]);
+
+  async function viewPayslip(stmt: Statement) {
+    const detail = await apiFetch<Statement>(`/api/payroll/statements/${stmt.id}`);
+    setViewStmt(detail);
+  }
+
+  if (loading) return <Loading />;
+
+  const totalPages = Math.ceil(totalCount / pageSize);
+
+  return (
+    <div className="space-y-4">
+      <h2 className="text-lg font-semibold text-slate-800">Pay Slips</h2>
+
+      {statements.length === 0 ? <EmptyState text="No pay slips generated yet." /> : (
+        <>
+          <div className="overflow-x-auto rounded-xl border border-slate-200">
+            <table className="w-full text-left text-sm">
+              <thead><tr className="border-b bg-slate-50 text-xs text-slate-500">
+                <th className="px-4 py-3 font-medium">Employee</th><th className="px-4 py-3 font-medium">Period</th>
+                <th className="px-4 py-3 font-medium text-right">Gross</th><th className="px-4 py-3 font-medium text-right">Deductions</th>
+                <th className="px-4 py-3 font-medium text-right">Net Pay</th><th className="px-4 py-3 font-medium">Status</th>
+                <th className="px-4 py-3 font-medium">View</th>
+              </tr></thead>
+              <tbody>
+                {statements.map(s => (
+                  <tr key={s.id} className="border-b border-slate-50 hover:bg-slate-50/50">
+                    <td className="px-4 py-3"><span className="font-medium text-slate-700">{s.employeeName}</span><br/><span className="text-xs text-slate-400">{s.employeeCode}</span></td>
+                    <td className="px-4 py-3 text-slate-600">{MONTHS[s.month - 1]} {s.year}</td>
+                    <td className="px-4 py-3 text-right font-mono text-slate-700">LKR {fmt(s.grossPay)}</td>
+                    <td className="px-4 py-3 text-right font-mono text-red-600">LKR {fmt(s.totalDeductions)}</td>
+                    <td className="px-4 py-3 text-right font-mono font-semibold text-slate-800">LKR {fmt(s.netPay)}</td>
+                    <td className="px-4 py-3"><Badge status={s.status} /></td>
+                    <td className="px-4 py-3"><button onClick={() => viewPayslip(s)} className="text-xs text-blue-600 hover:underline">Payslip</button></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {totalPages > 1 && (
+            <div className="flex items-center justify-center gap-2">
+              <button onClick={() => setPage(p => Math.max(1, p - 1))} disabled={page <= 1} className="rounded border px-3 py-1 text-sm disabled:opacity-40">Prev</button>
+              <span className="text-sm text-slate-500">Page {page} of {totalPages}</span>
+              <button onClick={() => setPage(p => Math.min(totalPages, p + 1))} disabled={page >= totalPages} className="rounded border px-3 py-1 text-sm disabled:opacity-40">Next</button>
+            </div>
+          )}
+        </>
+      )}
+
+      {viewStmt && viewStmt.lines && <PayslipModal statement={viewStmt} onClose={() => setViewStmt(null)} />}
+    </div>
+  );
+}
+
+/* ═══════════════════════════ SETTINGS ═══════════════════════════ */
+
+function SettingsTab() {
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [msg, setMsg] = useState("");
+
+  useEffect(() => {
+    apiFetch<Settings>("/api/payroll/settings").then(setSettings).catch(() => {}).finally(() => setLoading(false));
+  }, []);
+
+  async function handleSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault(); setSaving(true); setMsg("");
+    const fd = new FormData(e.currentTarget);
+    const payload = {
+      epfEmployeeRate: Number(fd.get("epfEmployeeRate")) / 100,
+      epfEmployerRate: Number(fd.get("epfEmployerRate")) / 100,
+      etfEmployerRate: Number(fd.get("etfEmployerRate")) / 100,
+    };
+    try {
+      const result = await apiFetch<Settings>("/api/payroll/settings", { method: "PUT", body: JSON.stringify(payload) });
+      setSettings(result);
+      setMsg("Settings saved successfully.");
+    } catch { setMsg("Failed to save settings."); }
+    finally { setSaving(false); }
+  }
+
+  if (loading) return <Loading />;
+
+  return (
+    <div className="max-w-lg">
+      <Card title="Statutory Rates">
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div>
+            <label className={labelCls}>EPF Employee Rate (%)</label>
+            <input name="epfEmployeeRate" type="number" step="0.01" className={inputCls}
+              defaultValue={settings ? (settings.epfEmployeeRate * 100).toFixed(2) : "8"} />
+          </div>
+          <div>
+            <label className={labelCls}>EPF Employer Rate (%)</label>
+            <input name="epfEmployerRate" type="number" step="0.01" className={inputCls}
+              defaultValue={settings ? (settings.epfEmployerRate * 100).toFixed(2) : "12"} />
+          </div>
+          <div>
+            <label className={labelCls}>ETF Employer Rate (%)</label>
+            <input name="etfEmployerRate" type="number" step="0.01" className={inputCls}
+              defaultValue={settings ? (settings.etfEmployerRate * 100).toFixed(2) : "3"} />
+          </div>
+          {msg && <div className={`rounded-lg px-4 py-2 text-sm ${msg.includes("success") ? "bg-green-50 text-green-700" : "bg-red-50 text-red-600"}`}>{msg}</div>}
+          <div className="flex justify-end pt-2">
+            <Button type="submit" disabled={saving}>{saving ? "Saving..." : "Save Settings"}</Button>
+          </div>
+        </form>
+      </Card>
+    </div>
+  );
+}
+
+/* ═══════════════════════ SHARED COMPONENTS ═══════════════════════ */
+
+function Card({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <div className="rounded-xl border border-slate-200 bg-white p-5">
+      <h3 className="mb-4 text-sm font-semibold text-slate-700">{title}</h3>
+      {children}
+    </div>
+  );
+}
+
+function Badge({ status }: { status: string }) {
+  return <span className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-medium ${badgeCls[status] || "bg-slate-100 text-slate-600"}`}>{status}</span>;
+}
+
+function ActionBtn({ label, onClick, loading }: { label: string; onClick: () => void; loading: boolean }) {
+  return <button onClick={onClick} disabled={loading} className="rounded bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-600 hover:bg-blue-100 disabled:opacity-50">{loading ? "..." : label}</button>;
+}
+
+function Loading() {
+  return <div className="flex items-center justify-center py-12"><div className="h-8 w-8 animate-spin rounded-full border-4 border-slate-200 border-t-blue-600" /></div>;
+}
+
+function EmptyState({ text }: { text: string }) {
+  return <div className="rounded-xl border border-dashed border-slate-200 py-10 text-center text-sm text-slate-400">{text}</div>;
+}
