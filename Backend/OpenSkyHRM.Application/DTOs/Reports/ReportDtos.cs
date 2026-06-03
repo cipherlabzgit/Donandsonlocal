@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace OpenSkyHRM.Application.DTOs.Reports;
 
 public class ReportCategoryDto
@@ -26,6 +28,7 @@ public class ReportResultDto
     public string ReportName { get; set; } = string.Empty;
     public string GeneratedAt { get; set; } = string.Empty;
     public List<string> Columns { get; set; } = new();
+    [JsonConverter(typeof(ReportRowsJsonConverter))]
     public List<Dictionary<string, object?>> Rows { get; set; } = new();
     public int TotalRows { get; set; }
 }
